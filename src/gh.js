@@ -1,33 +1,13 @@
-import { execFile } from "node:child_process";
 import { withRetry } from "./retry.js";
+import { sh, as, currentAccount } from "./exec.js";
 
-function run(args, options = {}) {
-  return new Promise((resolve, reject) => {
-    execFile("gh", args, { maxBuffer: 1024 * 1024 * 32, ...options }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(stderr?.trim() || err.message));
-        return;
-      }
-      resolve(stdout.trim());
-    });
-  });
-}
+const run = (args, { cwd } = {}) => sh("gh", args, cwd);
+const git = (args, cwd) => sh("git", args, cwd);
 
-function git(args, cwd) {
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, maxBuffer: 1024 * 1024 * 32 }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(stderr?.trim() || err.message));
-        return;
-      }
-      resolve(stdout.trim());
-    });
-  });
-}
+export { as };
 
 export async function whoami() {
-  const out = await run(["api", "user", "--jq", ".login"]);
-  return out;
+  return currentAccount() ?? run(["api", "user", "--jq", ".login"]);
 }
 
 export async function assignees(repo, number) {
@@ -53,19 +33,13 @@ export async function searchIssues(repo, filters) {
   return JSON.parse(out || "[]");
 }
 
+// Accounts gh has stored for github.com with a working token.
 export async function listAuthedLogins() {
-  // `gh auth status` prints human text; parse the account lines (only the ones with a valid keyring token).
-  const out = await run(["auth", "status"]).catch((e) => e.message); // exits non-zero if any account is broken, but still prints to stdout/stderr
-  const logins = [];
-  for (const line of out.split("\n")) {
-    const m = /Logged in to [\w.]+ account ([\w-]+) /.exec(line);
-    if (m && !line.includes("Failed")) logins.push(m[1]);
-  }
-  return logins;
-}
-
-export async function switchAccount(login) {
-  await run(["auth", "switch", "-u", login]);
+  // gh exits non-zero when any stored account is broken, but still prints the JSON.
+  const out = await sh("gh", ["auth", "status", "--json", "hosts"]).catch((e) => e.message);
+  let hosts;
+  try { hosts = JSON.parse(out).hosts; } catch { throw new Error(`can't read \`gh auth status\`: ${out.slice(0, 200)}`); }
+  return (hosts["github.com"] || []).filter((a) => a.state === "success").map((a) => a.login);
 }
 
 // Issues assigned to the authenticated user, open, across every repo gh can see.
@@ -83,30 +57,23 @@ export async function listAssignedIssues() {
   return JSON.parse(out || "[]");
 }
 
-// Issues assigned to one specific locally-authenticated account, without touching whichever
-// account is currently active (switches, queries, switches back — serialized by the caller).
-export async function listAssignedIssuesFor(login) {
-  const current = await whoami();
-  if (current !== login) await switchAccount(login);
-  try {
-    return await listAssignedIssues();
-  } finally {
-    if (current !== login) await switchAccount(current);
-  }
+export function listAssignedIssuesFor(login) {
+  return as(login, listAssignedIssues);
 }
 
 // Open issues assigned to you across every GitHub account `gh` has stored locally.
+// Parallel is safe: each lookup carries its own token instead of switching gh's active account.
 export async function listAssignedIssuesAllAccounts() {
   const logins = await listAuthedLogins();
-  const results = [];
-  for (const login of logins) {
-    const issues = await listAssignedIssuesFor(login).catch((err) => {
-      results.push({ account: login, error: err.message });
-      return [];
-    });
-    for (const i of issues) results.push({ account: login, ...i });
-  }
-  return results;
+  const perAccount = await Promise.all(
+    logins.map((login) =>
+      listAssignedIssuesFor(login).then(
+        (issues) => issues.map((i) => ({ account: login, ...i })),
+        (err) => [{ account: login, error: err.message }]
+      )
+    )
+  );
+  return perAccount.flat();
 }
 
 export async function viewIssue(repo, number) {
@@ -211,11 +178,32 @@ export async function cloneRepo(repo, destDir, { shallow = true } = {}) {
   await git(["remote", "set-url", "origin", `https://github.com/${repo}.git`], destDir);
 }
 
+// The open PR (if any) whose head is `headOwner:branch` — lets a re-run reuse an existing PR
+// instead of force-pushing over it and then failing on "a pull request already exists".
+export async function findOpenPr(repo, branch, headOwner) {
+  const out = await run([
+    "pr", "list", "--repo", repo, "--head", branch, "--state", "open",
+    "--json", "url,headRepositoryOwner",
+  ]);
+  const prs = JSON.parse(out || "[]");
+  return prs.find((p) => !headOwner || p.headRepositoryOwner?.login?.toLowerCase() === headOwner.toLowerCase())?.url ?? null;
+}
+
 export async function createPr({ repo, cwd, head, base, title, body }) {
-  const out = await withRetry(
-    () => run(["pr", "create", "--repo", repo, "--head", head, "--base", base, "--title", title, "--body", body], { cwd }),
-    { label: `open PR for ${repo}`, attempts: 3 }
-  );
+  let out;
+  try {
+    out = await withRetry(
+      () => run(["pr", "create", "--repo", repo, "--head", head, "--base", base, "--title", title, "--body", body], { cwd }),
+      { label: `open PR for ${repo}`, attempts: 3 }
+    );
+  } catch (err) {
+    // A retry after a timed-out-but-successful create lands here; the PR is real, so return it.
+    if (!/already exists/i.test(err.message)) throw err;
+    const [owner, branch] = head.includes(":") ? head.split(":") : [null, head];
+    const url = await findOpenPr(repo, branch, owner);
+    if (!url) throw err;
+    return url;
+  }
   // gh pr create prints the PR URL as the last line
   const lines = out.split("\n").filter(Boolean);
   return lines[lines.length - 1];
@@ -255,53 +243,18 @@ export async function prMergeStatus(repo, number) {
     "--repo",
     repo,
     "--json",
-    "state,mergeable,mergeStateStatus,url,baseRefName,headRefName,headRepositoryOwner",
+    "state,mergeable,mergeStateStatus,url,baseRefName,headRefName,headRepositoryOwner,mergedBy",
   ]);
   return JSON.parse(out);
 }
 
-// Scans every locally-authenticated account for one with real push/maintainer rights on `repo`
-// (the assignee account used to solve/open the PR almost never has this), and runs `fn` as that
-// account. `fn` receives the maintainer login, or null if none of your accounts qualify.
+// Finds a locally-authenticated account with push/maintainer rights on `repo` (the assignee
+// account that opened the PR almost never has this) and runs `fn(login)` as it, or `fn(null)`
+// if none qualifies. Checks the default account first, then the rest in parallel.
 export async function withMaintainerAccount(repo, fn) {
-  const prevAccount = await whoami();
-  // One try/finally around scan + fn: a network error mid-scan used to leave gh switched to
-  // whichever account was being probed.
-  try {
-    const logins = await listAuthedLogins();
-    let found = null;
-    for (const login of logins) {
-      if (login !== prevAccount) await switchAccount(login).catch(() => {});
-      if (await hasPushAccess(repo).catch(() => false)) {
-        found = login;
-        break;
-      }
-    }
-    return await fn(found);
-  } finally {
-    // Switch unconditionally: asking whoami() first is itself a network call that can fail.
-    await switchAccount(prevAccount).catch(() => {});
-  }
-}
-
-export async function withActingAccount(repo, number, fn) {
-  const prevAccount = await whoami();
-  let actingAccount = prevAccount;
-  try {
-    const assigned = await assignees(repo, number);
-    if (assigned.length === 1) {
-      const authed = await listAuthedLogins();
-      if (authed.includes(assigned[0])) {
-        actingAccount = assigned[0];
-        if (actingAccount !== prevAccount) await switchAccount(actingAccount);
-      }
-    }
-  } catch {
-    // fall through acting as whoever was already active
-  }
-  try {
-    return await fn(actingAccount);
-  } finally {
-    if (actingAccount !== prevAccount) await switchAccount(prevAccount).catch(() => {});
-  }
+  const [logins, current] = await Promise.all([listAuthedLogins(), whoami().catch(() => null)]);
+  const ordered = [...new Set([current, ...logins].filter(Boolean))];
+  const ok = await Promise.all(ordered.map((login) => as(login, () => hasPushAccess(repo)).catch(() => false)));
+  const found = ordered[ok.indexOf(true)] ?? null;
+  return as(found, () => fn(found));
 }

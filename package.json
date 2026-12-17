@@ -7,9 +7,13 @@
     "autosolve": "./bin/autosolve.js"
   },
   "scripts": {
-    "start": "node ./bin/autosolve.js"
+    "start": "node ./bin/autosolve.js",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "commander": "^12.1.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

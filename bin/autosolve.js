@@ -44,11 +44,11 @@ program
 program
   .command("solve <ref>")
   .description('Solve an issue, e.g. "owner/repo#123" — opens a PR when done')
-  .option("--model <model>", "model for the solve: a Claude model (claude-sonnet-5-5) or provider/model to run via opencode (opencode/deepseek-v4.1-flash-free)")
+  .option("--model <model>", "model for the solve: a Claude model (claude-sonnet-5-5) or provider/model to run via opencode (opencode/deepseek-v4.1-flash-free); default $AUTOSOLVE_MODEL")
   .action(async (ref, opts) => {
     console.log(`Solving ${ref}...`);
-    const result = await solveIssue(ref, { model: opts.model });
-    console.log(`Done. Run ${result.id}: ${result.prUrl}`);
+    const result = await solveIssue(ref, { model: opts.model ?? process.env.AUTOSOLVE_MODEL });
+    console.log(`${result.reused ? "PR already open" : "Done"}. Run ${result.id}: ${result.prUrl}`);
   });
 
 async function pMap(items, limit, worker) {
@@ -64,79 +64,86 @@ async function pMap(items, limit, worker) {
   return results;
 }
 
+const positiveInt = (v, name) => {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`--${name} must be a whole number >= 1, got "${v}"`);
+  return n;
+};
+
 program
   .command("solve-all")
   .description("Sync open issues assigned to you across every synced GitHub account and solve each one")
-  .option("--model <model>", "model for each solve: a Claude model, or provider/model to run via opencode")
-  .option("--concurrency <n>", "parallel solves per account (same account = no auth-switch race)", "4")
+  .option("--model <model>", "model for each solve: a Claude model, or provider/model to run via opencode; default $AUTOSOLVE_MODEL")
+  .option("--concurrency <n>", "parallel solves per account", "4")
+  .option("--accounts <n>", "accounts solved in parallel (each uses its own token, so this is safe)", "1")
   .option("--dry-run", "list what would be solved without actually running anything")
   .action(async (opts) => {
+    const concurrency = positiveInt(opts.concurrency, "concurrency");
+    const accountLanes = positiveInt(opts.accounts, "accounts");
+    const model = opts.model ?? process.env.AUTOSOLVE_MODEL;
+
     const rows = await gh.listAssignedIssuesAllAccounts();
-    const errors = rows.filter((r) => r.error);
-    for (const e of errors) console.log(`[${e.account}] skipping — ${e.error}`);
+    for (const e of rows.filter((r) => r.error)) console.log(`[${e.account}] skipping — ${e.error}`);
 
-    const done = new Set(store.listRuns().filter((r) => r.status === "done").map((r) => r.issue));
-    const targets = rows
-      .filter((r) => !r.error)
-      .map((r) => ({ account: r.account, ref: `${r.repository.nameWithOwner}#${r.number}` }))
-      .filter((t) => !done.has(t.ref));
+    // Skip issues already solved, or being solved right now by another autosolve process.
+    const runs = store.listRuns();
+    const skip = new Set(runs.filter((r) => r.status === "done" || r.status === "running").map((r) => r.issue));
+    const byAccount = new Map();
+    let total = 0;
+    for (const r of rows) {
+      if (r.error) continue;
+      const ref = `${r.repository.nameWithOwner}#${r.number}`;
+      if (skip.has(ref)) continue;
+      skip.add(ref); // assigned to two of your accounts: solve it once
+      if (!byAccount.has(r.account)) byAccount.set(r.account, []);
+      byAccount.get(r.account).push(ref);
+      total++;
+    }
 
-    if (!targets.length) {
-      console.log("Nothing to solve — every synced, assigned issue is already done.");
+    if (!total) {
+      console.log("Nothing to solve — every synced, assigned issue is already done or in progress.");
       return;
     }
-
-    const byAccount = new Map();
-    for (const t of targets) {
-      if (!byAccount.has(t.account)) byAccount.set(t.account, []);
-      byAccount.get(t.account).push(t.ref);
-    }
-
-    console.log(`${targets.length} issue(s) across ${byAccount.size} account(s):`);
+    console.log(`${total} issue(s) across ${byAccount.size} account(s):`);
     for (const [account, refs] of byAccount) console.log(`  [${account}] ${refs.length}: ${refs.join(", ")}`);
     if (opts.dryRun) return;
 
-    const concurrency = Math.max(1, Number(opts.concurrency) || 1);
-    const originalAccount = await gh.whoami();
-
-    // Across accounts: strictly sequential (shared global `gh` active-account state).
-    // Within one account: parallel — no account-switch race once everyone in the
-    // batch is already running as that account, so solveIssue's own per-call switch is a no-op.
-    // Stop the batch when claude itself can't run (usage limit, dead login): every later solve
-    // would fail identically. Fallback for wording we don't recognise: 3 bare claude crashes in
-    // a row. Other failures (push, PR) are per-issue/per-account and don't stop the batch.
+    // Stop everything when the agent itself can't run (usage limit, no credits, dead login):
+    // every later solve would fail identically. Fallback for wording we don't recognise:
+    // 3 bare agent crashes in a row. Other failures (push, PR) are per-issue and don't stop it.
     let stopReason = null;
     let crashStreak = 0;
     let attempted = 0;
-    for (const [account, refs] of byAccount) {
-      if (stopReason) break;
+    const counts = { done: 0, failed: 0, blocked: 0 };
+    await pMap([...byAccount], accountLanes, async ([account, refs]) => {
+      if (stopReason) return;
       console.log(`\n=== account ${account}: ${refs.length} issue(s), concurrency ${concurrency} ===`);
-      await gh.switchAccount(account);
       await pMap(refs, concurrency, async (ref) => {
         if (stopReason) return;
         attempted++;
         console.log(`--- solving ${ref} (${account}) ---`);
         try {
-          const result = await solveIssue(ref, { model: opts.model, account });
+          const result = await solveIssue(ref, { model, account });
           crashStreak = 0;
-          console.log(`done ${ref}: ${result.prUrl}`);
+          counts.done++;
+          console.log(`${result.reused ? "already open" : "done"} ${ref}: ${result.prUrl}`);
         } catch (err) {
+          counts[err.blocked ? "blocked" : "failed"]++;
           console.log(`${err.blocked ? "blocked" : "failed"} ${ref}: ${err.message}`);
           if (err.blocked) stopReason ??= err.message;
-          else if (/^(claude|opencode) exited with code/.test(err.message) && ++crashStreak >= 3) {
-            stopReason ??= "the agent crashed 3 times in a row — check `autosolve log <id>` on the latest runs";
-          } else if (!/^(claude|opencode) exited/.test(err.message)) crashStreak = 0;
+          else if (/^(claude|opencode) exited with code/.test(err.message)) {
+            if (++crashStreak >= 3) stopReason ??= "the agent crashed 3 times in a row — check `autosolve log <id>` on the latest runs";
+          } else crashStreak = 0;
         }
       });
-    }
+    });
+    const summary = `${counts.done} done, ${counts.failed} failed, ${counts.blocked} blocked`;
     if (stopReason) {
-      await gh.switchAccount(originalAccount).catch(() => {});
-      console.log(`\nsolve-all STOPPED: ${stopReason}\n${targets.length - attempted} issue(s) not started; re-run solve-all to continue.`);
+      console.log(`\nsolve-all STOPPED: ${stopReason}\n${summary}; ${total - attempted} issue(s) not started — re-run solve-all to continue.`);
       process.exitCode = 1;
       return;
     }
-    await gh.switchAccount(originalAccount).catch(() => {});
-    console.log("\nsolve-all finished.");
+    console.log(`\nsolve-all finished: ${summary}.`);
   });
 
 program
@@ -297,10 +304,52 @@ program
   });
 
 program
+  .command("stats")
+  .description("The success metric: how many autosolve PRs got merged, by model and account")
+  .option("--refresh", "first re-check live state of every still-open PR (same as pr-status)")
+  .action(async (opts) => {
+    if (opts.refresh) await checkAllMergeStatus();
+    const runs = store.listRuns();
+    const byStatus = {};
+    for (const r of runs) byStatus[r.status] = (byStatus[r.status] || 0) + 1;
+    console.log(`runs: ${runs.length}  ${Object.entries(byStatus).map(([k, v]) => `${k}=${v}`).join("  ")}`);
+
+    const prs = new Map(); // one row per PR, latest run wins
+    for (const r of runs) if (r.status === "done" && r.prUrl) prs.set(r.prUrl, r);
+    const table = (key) => {
+      const rows = new Map();
+      for (const r of prs.values()) {
+        const k = r[key] || "(unknown)";
+        const row = rows.get(k) || { prs: 0, merged: 0, closed: 0, gone: 0, open: 0, mergedBySelf: 0 };
+        row.prs++;
+        if (r.prState === "MERGED") row.merged++;
+        else if (r.prState === "CLOSED") row.closed++;
+        else if (r.prState === "GONE") row.gone++;
+        else row.open++;
+        if (r.prMergedBySelf) row.mergedBySelf++;
+        rows.set(k, row);
+      }
+      console.log(`\nby ${key}:`);
+      console.log(`  ${"".padEnd(34)} ${"PRs".padStart(5)} ${"merged".padStart(7)} ${"closed".padStart(7)} ${"gone".padStart(5)} ${"open".padStart(5)} ${"merge%".padStart(7)} ${"self-merged".padStart(12)}`);
+      for (const [k, v] of [...rows].sort((a, b) => b[1].prs - a[1].prs)) {
+        const decided = v.merged + v.closed;
+        const pct = decided ? `${Math.round((100 * v.merged) / decided)}%` : "-";
+        console.log(`  ${k.slice(0, 34).padEnd(34)} ${String(v.prs).padStart(5)} ${String(v.merged).padStart(7)} ${String(v.closed).padStart(7)} ${String(v.gone).padStart(5)} ${String(v.open).padStart(5)} ${pct.padStart(7)} ${String(v.mergedBySelf).padStart(12)}`);
+      }
+    };
+    table("model");
+    table("actingAccount");
+    console.log("\nmerge% = merged / (merged + closed). \"gone\" = PR no longer visible (repo deleted or author suspended). \"open\" includes PRs not re-checked yet: use --refresh.");
+  });
+
+program
   .command("chat")
   .description("Chat-style REPL: list issues, start solves, check runs, list/merge PRs")
   .action(async () => {
     await startChat();
   });
 
-program.parseAsync(process.argv);
+program.parseAsync(process.argv).catch((err) => {
+  console.error(`error: ${err.message}`);
+  process.exitCode = 1;
+});

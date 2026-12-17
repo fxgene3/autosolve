@@ -1,25 +1,66 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, rmSync, renameSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
-const DIR = join(homedir(), ".autosolve");
-const FILE = join(DIR, "runs.json");
+// AUTOSOLVE_HOME lets tests (or a second setup) use a separate state dir.
+const DIR = process.env.AUTOSOLVE_HOME || join(homedir(), ".autosolve");
+const RUNS = join(DIR, "runs");
+const LEGACY = join(DIR, "runs.json");
 
-function load() {
-  if (!existsSync(FILE)) return [];
-  return JSON.parse(readFileSync(FILE, "utf8"));
+// One JSON file per run, written via temp file + rename (atomic on one filesystem). The old
+// single runs.json was read-modify-written by every process, so parallel processes lost each
+// other's runs and a reader could see a half-written file.
+function writeAtomic(path, data) {
+  const tmp = `${path}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
+  writeFileSync(tmp, data);
+  renameSync(tmp, path);
 }
 
-function save(runs) {
-  mkdirSync(DIR, { recursive: true });
-  writeFileSync(FILE, JSON.stringify(runs, null, 2));
+function runPath(id) {
+  if (!/^[0-9a-f]{8}$/.test(id)) throw new Error(`invalid run id "${id}"`);
+  return join(RUNS, `${id}.json`);
+}
+
+function saveRun(run) {
+  writeAtomic(runPath(run.id), JSON.stringify(run, null, 2));
+}
+
+// One-time split of the legacy runs.json. Safe if two processes race: each file is
+// written atomically, and losing the final rename to the other process is fine.
+function migrate() {
+  if (!existsSync(LEGACY)) return;
+  mkdirSync(RUNS, { recursive: true });
+  for (const run of JSON.parse(readFileSync(LEGACY, "utf8"))) {
+    if (!existsSync(runPath(run.id))) saveRun(run);
+  }
+  try { renameSync(LEGACY, `${LEGACY}.migrated`); } catch (err) { if (err.code !== "ENOENT") throw err; }
+}
+
+function readRun(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return null; // unreadable file: skip it rather than take the whole CLI down
+  }
+}
+
+function loadAll() {
+  migrate();
+  if (!existsSync(RUNS)) return [];
+  return readdirSync(RUNS)
+    .filter((f) => /^[0-9a-f]{8}\.json$/.test(f))
+    .map((f) => readRun(join(RUNS, f)))
+    .filter(Boolean)
+    .sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)));
 }
 
 export function createRun({ repo, issue, branch }) {
-  const runs = load();
-  const id = randomUUID().slice(0, 8);
+  migrate();
+  mkdirSync(RUNS, { recursive: true });
+  let id;
+  do id = randomUUID().slice(0, 8); while (existsSync(runPath(id)));
   const run = {
     id,
     pid: process.pid,
@@ -33,25 +74,23 @@ export function createRun({ repo, issue, branch }) {
     finishedAt: null,
     logPath: join(DIR, "logs", `${id}.log`),
   };
-  runs.push(run);
-  save(runs);
+  saveRun(run);
   return run;
 }
 
 export function updateRun(id, patch) {
-  const runs = load();
-  const idx = runs.findIndex((r) => r.id === id);
-  if (idx === -1) throw new Error(`run ${id} not found`);
-  runs[idx] = { ...runs[idx], ...patch };
-  save(runs);
-  return runs[idx];
+  const current = existsSync(runPath(id)) ? readRun(runPath(id)) : null;
+  if (!current) throw new Error(`run ${id} not found`);
+  const next = { ...current, ...patch };
+  saveRun(next);
+  return next;
 }
 
 // No single solve takes this long; past it a "running" run is treated as dead even if its pid
 // was reused by an unrelated process, and pre-pid runs are judged on age alone.
 const MAX_RUN_MS = 6 * 60 * 60 * 1000;
 
-function isAlive(run) {
+export function isAlive(run) {
   if (Date.now() - Date.parse(run.startedAt) > MAX_RUN_MS) return false;
   if (!run.pid) return Date.now() - Date.parse(run.startedAt) < 2 * 60 * 60 * 1000;
   try {
@@ -65,19 +104,18 @@ function isAlive(run) {
 // Ctrl-C, SIGKILL, OOM or a sleeping laptop skip solveIssue's catch, leaving runs stuck at
 // "running" forever. Reap them whenever runs are read.
 export function listRuns() {
-  const runs = load();
-  let changed = false;
+  const runs = loadAll();
   for (const r of runs) {
     if (r.status === "running" && !isAlive(r)) {
       Object.assign(r, { status: "failed", error: "interrupted: process exited before the run finished", finishedAt: new Date().toISOString() });
-      changed = true;
+      saveRun(r);
     }
   }
-  if (changed) save(runs);
   return runs;
 }
 
 export function getRun(id) {
+  if (!/^[0-9a-f]{8}$/.test(id)) return undefined;
   return listRuns().find((r) => r.id === id);
 }
 

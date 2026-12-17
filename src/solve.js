@@ -1,18 +1,10 @@
-import { spawn, execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, writeFileSync, chmodSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import * as gh from "./gh.js";
 import * as store from "./store.js";
 import { withRetry } from "./retry.js";
-
-function sh(cmd, args, cwd) {
-  return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd, maxBuffer: 1024 * 1024 * 32 }, (err, stdout, stderr) => {
-      if (err) reject(new Error(stderr?.trim() || stdout?.trim() || err.message));
-      else resolve(stdout.trim());
-    });
-  });
-}
+import { sh, as, withoutGithubTokens } from "./exec.js";
 
 // Fast by default: most of these issues are small, well-specified bugs, not architecture work.
 // Callers can still override with an explicit model for anything that looks gnarlier.
@@ -22,9 +14,23 @@ const DEFAULT_MODEL = "claude-haiku-5-5";
 // explore an abstract/EPIC issue, not proof there's nothing to do.
 const ESCALATION_MODEL = "claude-sonnet-5-5";
 
-// Claude Code prints these when it can't run at all (usage cap or dead login). Every further
-// solve would fail the same way until the reset, so callers stop the batch instead of burning it.
-const BLOCKED_RE = /hit your (?:session |weekly |usage |5-hour |daily )?limit[^\n]*|usage limit reached[^\n]*|Failed to authenticate[^\n]*|OAuth session expired[^\n]*|Please run \/login[^\n]*/i;
+// The agent prints these when it can't run at all (usage cap, no credits, dead login). Every
+// further solve would fail the same way until it's fixed, so callers stop the batch instead of
+// burning it. opencode's "Insufficient balance" was 79 of 80 historical opencode crashes.
+const BLOCKED_RE = /hit your (?:session |weekly |usage |5-hour |daily )?limit[^\n]*|usage limit reached[^\n]*|Failed to authenticate[^\n]*|OAuth session expired[^\n]*|Please run \/login[^\n]*|Insufficient balance[^\n]*/i;
+
+// Only checked on a non-zero exit, and only against the end of the output, so an issue that
+// merely talks about "usage limits" doesn't stop a batch.
+export function detectBlocked(tail) {
+  return BLOCKED_RE.exec(tail.slice(-1500))?.[0] ?? null;
+}
+
+// Last non-empty output line, ANSI-stripped, for an error message you can act on without
+// opening the log ("opencode exited with code 1" alone told you nothing).
+export function lastLine(tail) {
+  const lines = tail.replace(/\x1b\[[0-9;]*m/g, "").split("\n").map((l) => l.trim()).filter(Boolean);
+  return (lines.at(-1) || "").slice(0, 200);
+}
 
 export class ClaudeBlockedError extends Error {
   constructor(detail) {
@@ -33,9 +39,13 @@ export class ClaudeBlockedError extends Error {
   }
 }
 
-// Same shell allowlist for every agent. (npm/node can still run arbitrary code — that's the
-// existing trust level for claude, not a new one.)
-const ALLOWED_CMDS = ["git", "npm", "yarn", "pnpm", "node", "jest", "pytest"];
+// The agent's prompt is built from issue text anyone on GitHub can write, so its shell is
+// limited to git subcommands that read or commit. npm/node/test runners were allowed before,
+// which let a hostile issue (or a repo's postinstall) run code on a machine that holds every
+// gh token — and the prompt already forbids running tests, so they bought nothing.
+// Bare `git` is not allowed: `git -c ...`, aliases and `git config` can run arbitrary commands.
+export const ALLOWED_GIT = ["add", "commit", "status", "diff", "log", "show", "ls-files", "grep", "rm", "mv"];
+const claudeAllow = (subs) => subs.flatMap((c) => [`Bash(git ${c})`, `Bash(git ${c} *)`]).join(" ");
 
 // `--model provider/model` (has a slash) runs through opencode, which reaches any provider it
 // has configured; anything else is a Claude model run through Claude Code.
@@ -52,7 +62,7 @@ function agentCommand(model, prompt) {
     args: [
       "-p", prompt,
       "--permission-mode", "acceptEdits",
-      "--allowedTools", ALLOWED_CMDS.map((c) => `Bash(${c} *)`).join(" "),
+      "--allowedTools", claudeAllow(ALLOWED_GIT),
       "--output-format", "text",
       "--model", model,
     ],
@@ -69,7 +79,10 @@ async function prepareOpencode(cloneDir) {
   if (tracked) await sh("git", ["update-index", "--skip-worktree", "opencode.json"], cloneDir);
   else appendFileSync(join(cloneDir, ".git", "info", "exclude"), "\nopencode.json\n");
   const bash = { "*": "deny" };
-  for (const c of ALLOWED_CMDS) bash[`${c} *`] = "allow";
+  for (const c of ALLOWED_GIT) {
+    bash[`git ${c}`] = "allow";
+    bash[`git ${c} *`] = "allow";
+  }
   if (existsSync(file)) chmodSync(file, 0o644);
   writeFileSync(file, JSON.stringify({ permission: { edit: "allow", bash, webfetch: "deny", websearch: "deny", external_directory: "deny" } }, null, 2));
   chmodSync(file, 0o444);
@@ -97,7 +110,7 @@ function isNoiseComment(c) {
 // Issue bodies in this tracker routinely cite the exact file (sometimes file:line) that needs
 // changing. Surfacing those up front lets the agent open them directly instead of spending
 // turns on ls/grep to rediscover what the report already says.
-function extractFileHints(text) {
+export function extractFileHints(text) {
   const re = /`?((?:[\w-]+\/)+[\w.-]+\.[a-zA-Z]{1,6})(?::(\d+))?`?/g;
   const seen = new Set();
   const hints = [];
@@ -141,13 +154,86 @@ function buildPrompt(issue, repo, number, { escalate = false } = {}) {
   ].filter(Boolean).join("\n\n");
 }
 
-// `account` pins the GitHub identity for this solve. solve-all already switched to that account
-// for the whole batch, and re-deriving the identity from the assignee here is unsafe at
-// concurrency > 1: an issue with a *different* single assignee would switch the shared `gh`
-// active account mid-batch, making sibling lanes push as the wrong user.
+// Case-insensitive filesystems (default macOS) can't hold two tracked paths differing only in
+// case; a fresh checkout then shows one of them as modified (all 32 historical "would be
+// overwritten by checkout" failures). Mark those paths skip-worktree so the checkout proceeds
+// and neither the agent's nor the harness's `git add -A` commits the phantom change.
+async function hideCaseCollisions(cloneDir, log) {
+  // Clean checkout = case-sensitive disk or no collisions: leave every path editable.
+  if (!(await sh("git", ["status", "--porcelain"], cloneDir)).trim()) return;
+  // Every member of a colliding group, not just the one `status` flags: once one is hidden, git
+  // reads its twin's bytes from disk and flags the other instead.
+  const groups = new Map();
+  for (const p of (await sh("git", ["ls-files", "-z"], cloneDir)).split("\0").filter(Boolean)) {
+    const k = p.toLowerCase();
+    groups.set(k, [...(groups.get(k) || []), p]);
+  }
+  const paths = [...groups.values()].filter((g) => g.length > 1).flat();
+  if (!paths.length) return;
+  log.write(`[checkout] ignoring ${paths.length} case-colliding path(s): ${paths.join(", ")}\n`);
+  await sh("git", ["update-index", "--skip-worktree", "--", ...paths], cloneDir);
+}
+
+export async function checkoutBranch(cloneDir, branch, startPoint, log) {
+  const args = ["checkout", "-f", "-B", branch, ...(startPoint ? [startPoint] : [])];
+  await sh("git", args, cloneDir); // -f: fresh clone, nothing local to lose
+  await hideCaseCollisions(cloneDir, log);
+}
+
+// Which local account should act for this issue: the caller's pin, else its single assignee
+// if we hold credentials for them, else the default account.
+async function pickAccount(repo, number, account, log) {
+  if (account) {
+    log.write(`[account] pinned to ${account} by caller\n`);
+    return account;
+  }
+  const fallback = await gh.whoami();
+  try {
+    const assigned = await gh.assignees(repo, number);
+    if (assigned.length === 1) {
+      const authed = await gh.listAuthedLogins();
+      if (authed.includes(assigned[0])) {
+        log.write(`[account] acting as assignee ${assigned[0]}\n`);
+        return assigned[0];
+      }
+      log.write(`[account] issue assigned to ${assigned[0]}, but no local gh credentials for that account — acting as ${fallback}\n`);
+    } else if (assigned.length > 1) {
+      log.write(`[account] issue has multiple assignees (${assigned.join(", ")}) — acting as ${fallback}\n`);
+    }
+  } catch (err) {
+    log.write(`[account] could not resolve assignee, acting as ${fallback}: ${err.message}\n`);
+  }
+  return fallback;
+}
+
+function runAgent(cmd, args, cloneDir, log) {
+  return new Promise((resolve, reject) => {
+    // PWD too, not just cwd: opencode takes its project dir from $PWD, so with only `cwd` it
+    // edited and committed in whatever dir autosolve was launched from (seen in testing).
+    // No GitHub tokens in the agent's env: it never needs them (the harness pushes).
+    const child = spawn(cmd, args, { cwd: cloneDir, env: { ...withoutGithubTokens(), PWD: cloneDir } });
+    let tail = ""; // last few KB of output, to tell "blocked" apart from a real crash
+    const keep = (chunk) => { tail = (tail + chunk).slice(-4096); };
+    child.stdout.on("data", keep);
+    child.stderr.on("data", keep);
+    child.stdout.pipe(log, { end: false });
+    child.stderr.pipe(log, { end: false });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) return resolve();
+      const blocked = detectBlocked(tail);
+      const last = lastLine(tail);
+      reject(blocked ? new ClaudeBlockedError(blocked) : new Error(`${cmd} exited with code ${code}${last ? `: ${last}` : ""}`));
+    });
+  });
+}
+
+// `account` pins the GitHub identity for this solve (solve-all passes it per account). All gh
+// and git calls below carry that account's token via as(); nothing touches gh's global
+// active account, so parallel solves for different accounts can't push as each other.
 export async function solveIssue(ref, { model, account } = {}) {
   const { repo, number } = parseIssueRef(ref);
-  const issue = await gh.viewIssue(repo, number);
+  const issue = await as(account, () => gh.viewIssue(repo, number));
   if (issue.state !== "OPEN") {
     throw new Error(`issue ${ref} is ${issue.state.toLowerCase()}, not open`);
   }
@@ -157,155 +243,116 @@ export async function solveIssue(ref, { model, account } = {}) {
   mkdirSync(store.logDir(), { recursive: true });
   const log = createWriteStream(run.logPath, { flags: "a" });
 
-  // Act as whichever GitHub account the issue is actually assigned to, not whoever `gh` defaults to.
-  const prevAccount = await gh.whoami();
-  let actingAccount = account || prevAccount;
-  if (account) {
-    log.write(`[account] pinned to ${account} by caller\n`);
-  } else {
-    try {
-      const assigned = await gh.assignees(repo, number);
-      if (assigned.length === 1) {
-        const authed = await gh.listAuthedLogins();
-        if (authed.includes(assigned[0])) {
-          actingAccount = assigned[0];
-          if (actingAccount !== prevAccount) {
-            log.write(`[account] issue assigned to ${actingAccount}; switching from ${prevAccount}\n`);
-            await gh.switchAccount(actingAccount);
-          }
-        } else {
-          log.write(`[account] issue assigned to ${assigned[0]}, but no local gh credentials for that account — staying as ${prevAccount}\n`);
-        }
-      } else if (assigned.length > 1) {
-        log.write(`[account] issue has multiple assignees (${assigned.join(", ")}) — staying as ${prevAccount}\n`);
-      }
-    } catch (err) {
-      log.write(`[account] could not resolve assignee, staying as ${prevAccount}: ${err.message}\n`);
-    }
-  }
-
+  let actingAccount = account ?? null;
   let cloneDir = null;
   try {
-    const base = await gh.defaultBranch(repo);
-    const canPush = await gh.hasPushAccess(repo);
-    let pushRepo = repo; // the repo we `git push` branches to
-    let prHead = branch; // the --head argument passed to `gh pr create`
+    actingAccount = await pickAccount(repo, number, account, log);
+    return await as(actingAccount, async () => {
+      const base = await gh.defaultBranch(repo);
+      const canPush = await gh.hasPushAccess(repo);
+      let pushRepo = repo; // the repo we `git push` branches to
+      let prHead = branch; // the --head argument passed to `gh pr create`
 
-    if (!canPush) {
-      log.write(`[fork] no push access to ${repo}, forking under authenticated user\n`);
-      pushRepo = await gh.ensureFork(repo);
-      const login = pushRepo.split("/")[0];
-      prHead = `${login}:${branch}`;
-      log.write(`[fork] using ${pushRepo}\n`);
-    }
+      if (!canPush) {
+        log.write(`[fork] no push access to ${repo}, forking under ${actingAccount}\n`);
+        pushRepo = await gh.ensureFork(repo);
+        prHead = `${pushRepo.split("/")[0]}:${branch}`;
+        log.write(`[fork] using ${pushRepo}\n`);
+      }
 
-    cloneDir = join(store.workDir(), `${repo.replace("/", "__")}-${run.id}`);
-    log.write(`[clone] ${pushRepo} -> ${cloneDir}\n`);
-    await gh.cloneRepo(pushRepo, cloneDir);
-    if (!canPush) {
-      // `gh repo clone` already wires an `upstream` remote when the cloned repo is a fork.
-      await sh("git", ["remote", "add", "upstream", `https://github.com/${repo}.git`], cloneDir).catch(() => {});
-      await withRetry(() => sh("git", ["fetch", "--depth=1", "upstream", base], cloneDir), { label: "fetch upstream" });
-      await sh("git", ["checkout", "-b", branch, `upstream/${base}`], cloneDir);
-    } else {
-      await sh("git", ["checkout", "-b", branch], cloneDir);
-    }
+      // Idempotency: a PR for this issue from this account is already open (e.g. an earlier run
+      // was interrupted after opening it). Reuse it instead of re-solving and force-pushing over it.
+      const existing = await gh.findOpenPr(repo, branch, pushRepo.split("/")[0]);
+      if (existing) {
+        log.write(`[pr] already open, reusing: ${existing}\n`);
+        store.updateRun(run.id, { status: "done", prUrl: existing, reused: true, actingAccount, finishedAt: new Date().toISOString() });
+        return { ...run, status: "done", prUrl: existing, reused: true };
+      }
 
-    const diffBaseRef = canPush ? base : `upstream/${base}`;
-    async function runAgentPass(prompt, passModel) {
-      const { cmd, args } = agentCommand(passModel, prompt);
-      if (cmd === "opencode") await prepareOpencode(cloneDir);
-      await new Promise((resolve, reject) => {
-        // PWD too, not just cwd: opencode takes its project dir from $PWD, so with only `cwd` it
-        // edited and committed in whatever dir autosolve was launched from (seen in testing).
-        const child = spawn(cmd, args, { cwd: cloneDir, env: { ...process.env, PWD: cloneDir } });
-        let tail = ""; // last few KB of output, to tell "blocked" apart from a real crash
-        const keep = (chunk) => { tail = (tail + chunk).slice(-4096); };
-        child.stdout.on("data", keep);
-        child.stderr.on("data", keep);
-        child.stdout.pipe(log, { end: false });
-        child.stderr.pipe(log, { end: false });
-        child.on("error", reject);
-        child.on("close", (code) => {
-          if (code === 0) return resolve();
-          const blocked = BLOCKED_RE.exec(tail);
-          reject(blocked ? new ClaudeBlockedError(blocked[0]) : new Error(`${cmd} exited with code ${code}`));
-        });
+      cloneDir = join(store.workDir(), `${repo.replace("/", "__")}-${run.id}`);
+      log.write(`[clone] ${pushRepo} -> ${cloneDir}\n`);
+      await gh.cloneRepo(pushRepo, cloneDir);
+      if (!canPush) {
+        // `gh repo clone` already wires an `upstream` remote when the cloned repo is a fork.
+        await sh("git", ["remote", "add", "upstream", `https://github.com/${repo}.git`], cloneDir).catch(() => {});
+        await withRetry(() => sh("git", ["fetch", "--depth=1", "upstream", base], cloneDir), { label: "fetch upstream" });
+        await checkoutBranch(cloneDir, branch, `upstream/${base}`, log);
+      } else {
+        await checkoutBranch(cloneDir, branch, null, log);
+      }
+
+      const diffBaseRef = canPush ? base : `upstream/${base}`;
+      async function runAgentPass(prompt, passModel) {
+        const { cmd, args } = agentCommand(passModel, prompt);
+        if (cmd === "opencode") await prepareOpencode(cloneDir);
+        await runAgent(cmd, args, cloneDir, log);
+
+        // Don't depend on the agent remembering to commit: stage and commit anything left dirty.
+        // Non-fatal: if it fails, the agent's own commit may already hold the fix; diffStat decides.
+        const dirty = await sh("git", ["status", "--porcelain"], cloneDir);
+        if (dirty.trim()) {
+          log.write(`\n[harness] committing changes the agent left uncommitted\n`);
+          await sh("git", ["add", "-A"], cloneDir);
+          try {
+            await sh("git", ["commit", "-m", `Fix: ${issue.title}\n\nResolves ${repo}#${number}.`], cloneDir);
+          } catch (err) {
+            log.write(`\n[harness] fallback commit failed, continuing (agent's own commit may already cover this): ${err.message}\n`);
+          }
+        }
+        const diffStat = await sh("git", ["diff", "--stat", `${diffBaseRef}..HEAD`], cloneDir).catch(() => "");
+        return diffStat.trim();
+      }
+
+      const fastPrompt = buildPrompt(issue, repo, number);
+      let usedModel = model || DEFAULT_MODEL;
+      log.write(`[prompt: fast pass, ${usedModel}]\n${fastPrompt}\n\n[agent output]\n`);
+      let diffStat = await runAgentPass(fastPrompt, usedModel);
+
+      if (!diffStat && !model) {
+        log.write(`\n[escalate] fast pass made no changes — retrying with ${ESCALATION_MODEL}\n`);
+        const escalatedPrompt = buildPrompt(issue, repo, number, { escalate: true });
+        log.write(`[prompt: escalation pass, ${ESCALATION_MODEL}]\n${escalatedPrompt}\n\n[agent output]\n`);
+        usedModel = ESCALATION_MODEL;
+        diffStat = await runAgentPass(escalatedPrompt, ESCALATION_MODEL);
+      }
+
+      if (!diffStat) {
+        throw new Error("agent made no changes — nothing to open a PR for");
+      }
+      log.write(`\n[diff]\n${diffStat}\n`);
+
+      // Force is safe here: we checked above that no open PR uses this branch, so whatever is on
+      // it is a leftover from an earlier failed attempt.
+      await withRetry(() => sh("git", ["push", "-f", "-u", "origin", branch], cloneDir), { label: "push branch" });
+      if (!canPush) {
+        // pushRepo may be a fork we just created — give GitHub's API a moment to see the branch.
+        await gh.waitForBranch(pushRepo, branch);
+      }
+      const prUrl = await gh.createPr({
+        repo,
+        cwd: cloneDir,
+        head: prHead,
+        base,
+        title: `Fix: ${issue.title}`,
+        body: `Resolves ${repo}#${number}.\n\nOpened automatically by autosolve-cli (model: \`${usedModel}\`).\n\nCloses #${number}`,
       });
 
-      // Don't depend on the agent remembering to commit: stage and commit anything left dirty.
-      // Non-fatal: pre-existing unrelated dirty files (e.g. case-colliding paths on a
-      // case-insensitive filesystem) can make this fail even though the agent's own commit
-      // already has the real fix. If so, the diffStat check below still finds it.
-      const dirty = await sh("git", ["status", "--porcelain"], cloneDir);
-      if (dirty.trim()) {
-        log.write(`\n[harness] committing changes the agent left uncommitted\n`);
-        await sh("git", ["add", "-A"], cloneDir);
-        try {
-          await sh("git", ["commit", "-m", `Fix: ${issue.title}\n\nResolves ${repo}#${number}.`], cloneDir);
-        } catch (err) {
-          log.write(`\n[harness] fallback commit failed, continuing (agent's own commit may already cover this): ${err.message}\n`);
-        }
-      }
-      const diffStat = await sh("git", ["diff", "--stat", `${diffBaseRef}..HEAD`], cloneDir).catch(() => "");
-      return diffStat.trim();
-    }
-
-    const fastPrompt = buildPrompt(issue, repo, number);
-    log.write(`[prompt: fast pass, ${model || DEFAULT_MODEL}]\n${fastPrompt}\n\n[claude output]\n`);
-    let usedModel = model || DEFAULT_MODEL;
-    let diffStat = await runAgentPass(fastPrompt, usedModel);
-
-    if (!diffStat && !model) {
-      log.write(`\n[escalate] fast pass made no changes — retrying with ${ESCALATION_MODEL}\n`);
-      const escalatedPrompt = buildPrompt(issue, repo, number, { escalate: true });
-      log.write(`[prompt: escalation pass, ${ESCALATION_MODEL}]\n${escalatedPrompt}\n\n[claude output]\n`);
-      usedModel = ESCALATION_MODEL;
-      diffStat = await runAgentPass(escalatedPrompt, ESCALATION_MODEL);
-    }
-
-    if (!diffStat) {
-      throw new Error("agent made no changes — nothing to open a PR for");
-    }
-    log.write(`\n[diff]\n${diffStat}\n`);
-
-    // Force: `branch` is a deterministic, autosolve-owned name (autosolve/issue-<n>). A retried
-    // solve-all for an issue that previously failed partway through can collide with a stale
-    // remote branch left by that earlier attempt — safe to overwrite since nothing else pushes here.
-    await withRetry(() => sh("git", ["push", "-f", "-u", "origin", branch], cloneDir), { label: "push branch" });
-    if (!canPush) {
-      // pushRepo is a fork we just created/pushed to for the first time — give GitHub's API
-      // a moment to catch up before asking it to diff across the fork boundary.
-      await gh.waitForBranch(pushRepo, branch);
-    }
-    const prUrl = await gh.createPr({
-      repo,
-      cwd: cloneDir,
-      head: prHead,
-      base,
-      title: `Fix: ${issue.title}`,
-      body: `Resolves ${repo}#${number}.\n\nOpened automatically by autosolve-cli (model: \`${usedModel}\`).\n\nCloses #${number}`,
+      store.updateRun(run.id, { status: "done", prUrl, model: usedModel, actingAccount, finishedAt: new Date().toISOString() });
+      log.write(`\n[pr] ${prUrl}\n`);
+      return { ...run, status: "done", prUrl };
     });
-
-    store.updateRun(run.id, { status: "done", prUrl, model: usedModel, actingAccount, finishedAt: new Date().toISOString() });
-    log.write(`\n[pr] ${prUrl}\n`);
-    log.end();
-    return { ...run, status: "done", prUrl };
   } catch (err) {
     // "blocked" isn't a verdict on the issue: solve-all retries it, and it stays out of failure stats.
     store.updateRun(run.id, { status: err.blocked ? "blocked" : "failed", error: err.message, actingAccount, finishedAt: new Date().toISOString() });
     log.write(`\n[error] ${err.message}\n`);
-    log.end();
     throw err;
   } finally {
+    log.end();
     // Always drop the clone: the log keeps the prompt, agent output and diffstat, and
     // resolve-conflicts re-clones (full depth) if it needs a working tree.
     // shortcut: rm errors are ignored; `autosolve clean` sweeps anything left behind.
     if (cloneDir) {
       try { store.removeDir(cloneDir); } catch {}
-    }
-    if (actingAccount !== prevAccount) {
-      await gh.switchAccount(prevAccount).catch(() => {});
     }
   }
 }

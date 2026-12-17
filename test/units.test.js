@@ -1,0 +1,65 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+process.env.AUTOSOLVE_HOME = mkdtempSync(join(tmpdir(), "autosolve-test-"));
+const { route, runTool } = await import("../src/chat.js");
+const { detectBlocked, lastLine, ALLOWED_GIT, extractFileHints, parseIssueRef } = await import("../src/solve.js");
+const { as, currentAccount, withoutGithubTokens } = await import("../src/exec.js");
+const { validate } = await import("../src/assign.js");
+
+test("chat parser routes by first word (old one misrouted these)", () => {
+  assert.deepEqual(route("solve acme/issue-tracker#3"), ["start_solve", { ref: "acme/issue-tracker#3" }]);
+  assert.deepEqual(route("merge x/status-page 4"), ["merge_pr", { repo: "x/status-page", number: 4 }]);
+  assert.deepEqual(route("prs acme/run-tools"), ["list_prs", { repo: "acme/run-tools" }]);
+  assert.deepEqual(route("list my issues"), ["list_issues", {}]);
+  assert.deepEqual(route("runs"), ["check_runs", {}]);
+  assert.equal(route("what is the status of my life"), null);
+  assert.equal(route("assign o/r alice 3 4")[1].numbers.length, 2);
+});
+
+test("chat never merges: merge_pr only returns the CLI command", async () => {
+  const out = await runTool("merge_pr", { repo: "o/r", number: 7, confirmed: true });
+  assert.match(out, /^Not merged/);
+  assert.match(out, /autosolve merge o\/r 7 --yes/);
+  assert.match(await runTool("merge_pr", { repo: "o/r; rm -rf /", number: 7 }), /invalid/);
+});
+
+test("chat start_solve returns immediately and validates the ref", async () => {
+  let started;
+  const out = await runTool("start_solve", { ref: "o/r#5" }, { startSolve: (ref) => { started = ref; return new Promise(() => {}); } });
+  assert.match(out, /started o\/r#5/);
+  assert.equal(started, "o/r#5");
+  await assert.rejects(runTool("start_solve", { ref: "nope" }), /expected/);
+});
+
+test("opencode's out-of-credits message counts as blocked", () => {
+  assert.match(detectBlocked("> build\nError: Insufficient balance. Top up at https://x"), /Insufficient balance/);
+  assert.match(detectBlocked("You've hit your weekly limit · resets 5pm"), /hit your weekly limit/);
+  assert.equal(detectBlocked("Error: something else"), null);
+  // only the tail counts: an issue that merely mentions limits early in the output doesn't block
+  assert.equal(detectBlocked("usage limit reached in the API docs\n" + "x".repeat(2000) + "\nError: boom"), null);
+  assert.equal(lastLine("a\n\x1b[31mError: boom\x1b[0m\n\n"), "Error: boom");
+});
+
+test("agent shell allowlist is git-only, no code runners", () => {
+  for (const bad of ["npm", "node", "yarn", "pnpm", "jest", "pytest", "config", "-c"]) assert.ok(!ALLOWED_GIT.includes(bad), bad);
+});
+
+test("per-call account context is isolated across concurrent chains", async () => {
+  const seen = await Promise.all(["a", "b", "c"].map((l) => as(l, async () => { await new Promise((r) => setTimeout(r, 5)); return currentAccount(); })));
+  assert.deepEqual(seen, ["a", "b", "c"]);
+  assert.equal(currentAccount(), null);
+  assert.equal(await as(null, () => currentAccount()), null);
+  const env = withoutGithubTokens({ GH_TOKEN: "x", GITHUB_TOKEN: "y", PATH: "/bin" });
+  assert.deepEqual(env, { PATH: "/bin" });
+});
+
+test("parsers and validators", () => {
+  assert.deepEqual(parseIssueRef("o/r.js#12"), { repo: "o/r.js", number: 12 });
+  assert.throws(() => parseIssueRef("o/r#x"));
+  assert.equal(validate("o/r", "alice", [1, 2]), null);
+  assert.match(validate("o/r", "bad login!", []), /invalid/);
+  assert.deepEqual(extractFileHints("see `src/a.js:10` and src/a.js:10 and lib/b.ts"), ["src/a.js:10", "lib/b.ts"]);
+});

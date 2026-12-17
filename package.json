@@ -1,0 +1,15 @@
+{
+  "name": "autosolve-cli",
+  "version": "0.1.0",
+  "description": "Chat-driven GitHub issue solver: assigned issues -> pull requests you approve.",
+  "type": "module",
+  "bin": {
+    "autosolve": "./bin/autosolve.js"
+  },
+  "scripts": {
+    "start": "node ./bin/autosolve.js"
+  },
+  "dependencies": {
+    "commander": "^12.1.0"
+  }
+}

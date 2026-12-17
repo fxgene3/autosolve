@@ -1,7 +1,18 @@
-import { withRetry } from "./retry.js";
+import { withRetry, isTransient } from "./retry.js";
 import { sh, as, currentAccount } from "./exec.js";
 
-const run = (args, { cwd } = {}) => sh("gh", args, cwd);
+// Read-only gh commands get automatic retry on network flakes. Under a 5% flake rate, 16 of 60
+// stress-test solves failed because only clone/fork/push/PR-create retried. Writes (issue edit,
+// fork, PR create/merge, clone) keep their own explicit retry + idempotency handling instead,
+// so nothing is retried twice or blindly.
+const READ_ONLY = new Set(["api", "issue view", "repo view", "search issues", "pr list", "pr view", "auth status", "auth token"]);
+const isReadOnly = (args) => READ_ONLY.has(args[0]) || READ_ONLY.has(`${args[0]} ${args[1]}`);
+
+const run = (args, { cwd } = {}) => {
+  const once = () => sh("gh", args, cwd);
+  if (!isReadOnly(args) || args.includes("--method") || args.includes("-X")) return once();
+  return withRetry(once, { attempts: 4, label: `gh ${args.slice(0, 2).join(" ")}`, retryIf: isTransient });
+};
 const git = (args, cwd) => sh("git", args, cwd);
 
 export { as };
@@ -36,7 +47,12 @@ export async function searchIssues(repo, filters) {
 // Accounts gh has stored for github.com with a working token.
 export async function listAuthedLogins() {
   // gh exits non-zero when any stored account is broken, but still prints the JSON.
-  const out = await sh("gh", ["auth", "status", "--json", "hosts"]).catch((e) => e.message);
+  // A network flake makes gh exit non-zero too, so retry on flake signatures, then fall back
+  // to the printed output.
+  const out = await withRetry(
+    () => sh("gh", ["auth", "status", "--json", "hosts"]).catch((e) => { if (isTransient(e)) throw e; return e.message; }),
+    { attempts: 4, label: "gh auth status", retryIf: isTransient }
+  );
   let hosts;
   try { hosts = JSON.parse(out).hosts; } catch { throw new Error(`can't read \`gh auth status\`: ${out.slice(0, 200)}`); }
   return (hosts["github.com"] || []).filter((a) => a.state === "success").map((a) => a.login);
@@ -133,7 +149,6 @@ export async function ensureFork(repo) {
     await withRetry(() => run(["repo", "fork", repo, "--fork-name", forkName, "--clone=false"]), {
       label: `fork ${repo}`,
       attempts: 5,
-      baseMs: 3000,
     }).catch((err) => {
       // A fork that already exists (ours, from a prior run) also surfaces as a 403/422 here —
       // treat "it already exists under our name" as success rather than a failure. (We already

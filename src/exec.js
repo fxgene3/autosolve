@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { withRetry, isTransient } from "./retry.js";
 
 // Which GitHub account the current async call chain acts as. Replaces `gh auth switch`, which
 // mutated one machine-wide "active account" and let parallel lanes push as each other
@@ -43,7 +44,7 @@ async function verifiedToken(login) {
 
 async function tokenFor(login) {
   if (!tokens.has(login)) {
-    const p = verifiedToken(login);
+    const p = withRetry(() => verifiedToken(login), { attempts: 4, label: `token for ${login}`, retryIf: isTransient });
     tokens.set(login, p);
     p.catch(() => tokens.delete(login));
   }

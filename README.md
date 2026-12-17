@@ -39,10 +39,20 @@ The agent's prompt includes issue text that anyone on GitHub can write. So the a
 
 Known limit: the agent still runs on your machine as you and can *read* files there. Full isolation needs a container without credentials (not built).
 
+## Reliability
+
+- **Network flakes:** read-only `gh` calls retry automatically on network errors (TLS/timeouts/5xx). Writes (fork, clone, push, PR create) have their own retry plus idempotency: an already-open PR is reused, never duplicated.
+- **Agent time limit:** each agent pass is killed after 30 min (`AUTOSOLVE_AGENT_TIMEOUT_MIN`), together with its subprocesses.
+- **Ctrl-C:** the first press stops new work, kills running agents, deletes their clones and records the runs as `interrupted`, which `solve-all` retries. A second press exits immediately. Clones left by a hard kill are swept on the next `solve`/`solve-all`.
+- **One solver per issue:** a lock in `~/.autosolve/locks/` stops two autosolve processes from solving the same issue. A crashed holder's lock is taken over.
+- **Prompt size:** the prompt goes to Claude Code on stdin. Issue body and comments are capped, keeping the newest comments.
+
+Run statuses: `running`, `done`, `failed`, `blocked` (agent can't run: usage limit, no credits, login), `interrupted` (Ctrl-C or the process died). Only `failed` counts against you.
+
 ## State
 
 `~/.autosolve/` (override with `AUTOSOLVE_HOME`): `runs/<id>.json` (one file per run, written atomically), `logs/<id>.log`, `work/` (temporary clones). A legacy `runs.json` is migrated automatically and kept as `runs.json.migrated`.
 
 ## Tests
 
-`npm test`: chat routing, blocked-agent detection, account isolation, parallel-process run store, case-colliding checkouts, CLI smoke test.
+`npm test` (~20 s): unit tests, plus end-to-end tests (`test/e2e.test.js`) that run the real CLI against a fake GitHub: a fake `gh` and `claude` on `PATH`, and local bare repos via git `insteadOf`, so nothing touches github.com. Scenarios: fork and direct-push solves, PR reuse, every gh call failing once, out of credits, a hung agent, Ctrl-C mid-batch, two concurrent `solve-all`s, and a huge issue thread.

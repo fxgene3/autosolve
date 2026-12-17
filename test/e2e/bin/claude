@@ -1,0 +1,32 @@
+#!/usr/bin/env node
+// Fake Claude Code for end-to-end tests. Behaviour comes from tags in the issue title.
+const fs = require("fs"), path = require("path"), { execFileSync } = require("child_process");
+const argv = process.argv;
+const pIdx = argv.indexOf("-p");
+const inline = argv[pIdx + 1] && !argv[pIdx + 1].startsWith("--") ? argv[pIdx + 1] : null;
+const prompt = inline ?? fs.readFileSync(0, "utf8"); // autosolve sends the prompt on stdin
+const model = argv[argv.indexOf("--model") + 1];
+const ref = /issue (\S+#\d+)/.exec(prompt)?.[1] || "?";
+const title = /Issue title: (.*)/.exec(prompt)?.[1] || "";
+const FAKE = process.env.FAKE;
+fs.mkdirSync(path.join(FAKE, "pids"), { recursive: true });
+fs.writeFileSync(path.join(FAKE, "pids", String(process.pid)), ref);
+fs.appendFileSync(path.join(FAKE, "agent.log"), JSON.stringify({
+  ref, model, pid: process.pid, promptBytes: Buffer.byteLength(prompt), viaStdin: inline == null,
+  cwdOk: process.cwd() === process.env.PWD, ghToken: !!process.env.GH_TOKEN,
+}) + "\n");
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+if (title.includes("[hang]")) setInterval(() => {}, 1000); // never exits on its own
+else main();
+
+function main() {
+sleep(Number(process.env.FAKE_AGENT_MS || 50));
+if (title.includes("[crash]")) { console.log("Error: something broke"); process.exit(1); }
+if (title.includes("[blocked]")) { console.log("> build\nError: Insufficient balance. Top up at https://example"); process.exit(1); }
+if (title.includes("[noop]")) { console.log("Nothing to change."); process.exit(0); }
+const n = ref.split("#")[1];
+fs.writeFileSync(`fix-${n}.txt`, `fixed by ${model}\n`);
+execFileSync("git", ["add", "-A"]);
+execFileSync("git", ["commit", "-qm", `fix #${n}`]);
+console.log("done");
+}

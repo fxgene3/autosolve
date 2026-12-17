@@ -7,6 +7,18 @@ import { solveIssue } from "../src/solve.js";
 import { startChat } from "../src/chat.js";
 import { validate, issuesCommentedBy, issuesAssignedTo, bulkSetAssignee } from "../src/assign.js";
 import { connectedRepos, checkAllMergeStatus, resolveAllConflicts } from "../src/conflicts.js";
+import { installSignalHandlers, isStopping } from "../src/lifecycle.js";
+
+installSignalHandlers();
+
+// Clones from solves that were killed hard (no chance to clean up). Cheap to check every start.
+function sweepDeadClones() {
+  const dead = store.deadClones();
+  for (const path of dead) {
+    try { store.removeDir(path); } catch {}
+  }
+  if (dead.length) console.log(`(removed ${dead.length} clone(s) left by interrupted runs)`);
+}
 
 const program = new Command();
 program.name("autosolve").description("Assigned issues -> pull requests you approve.");
@@ -46,6 +58,7 @@ program
   .description('Solve an issue, e.g. "owner/repo#123" — opens a PR when done')
   .option("--model <model>", "model for the solve: a Claude model (claude-sonnet-5-5) or provider/model to run via opencode (opencode/deepseek-v4.1-flash-free); default $AUTOSOLVE_MODEL")
   .action(async (ref, opts) => {
+    sweepDeadClones();
     console.log(`Solving ${ref}...`);
     const result = await solveIssue(ref, { model: opts.model ?? process.env.AUTOSOLVE_MODEL });
     console.log(`${result.reused ? "PR already open" : "Done"}. Run ${result.id}: ${result.prUrl}`);
@@ -107,6 +120,7 @@ program
     console.log(`${total} issue(s) across ${byAccount.size} account(s):`);
     for (const [account, refs] of byAccount) console.log(`  [${account}] ${refs.length}: ${refs.join(", ")}`);
     if (opts.dryRun) return;
+    sweepDeadClones();
 
     // Stop everything when the agent itself can't run (usage limit, no credits, dead login):
     // every later solve would fail identically. Fallback for wording we don't recognise:
@@ -114,12 +128,13 @@ program
     let stopReason = null;
     let crashStreak = 0;
     let attempted = 0;
-    const counts = { done: 0, failed: 0, blocked: 0 };
+    const counts = { done: 0, failed: 0, blocked: 0, interrupted: 0, skipped: 0 };
+    const halted = () => stopReason || isStopping();
     await pMap([...byAccount], accountLanes, async ([account, refs]) => {
-      if (stopReason) return;
+      if (halted()) return;
       console.log(`\n=== account ${account}: ${refs.length} issue(s), concurrency ${concurrency} ===`);
       await pMap(refs, concurrency, async (ref) => {
-        if (stopReason) return;
+        if (halted()) return;
         attempted++;
         console.log(`--- solving ${ref} (${account}) ---`);
         try {
@@ -128,8 +143,10 @@ program
           counts.done++;
           console.log(`${result.reused ? "already open" : "done"} ${ref}: ${result.prUrl}`);
         } catch (err) {
-          counts[err.blocked ? "blocked" : "failed"]++;
-          console.log(`${err.blocked ? "blocked" : "failed"} ${ref}: ${err.message}`);
+          const kind = err.blocked ? "blocked" : err.interrupted ? "interrupted" : err.skipped ? "skipped" : "failed";
+          counts[kind]++;
+          console.log(`${kind} ${ref}: ${err.message}`);
+          if (err.interrupted || err.skipped) return;
           if (err.blocked) stopReason ??= err.message;
           else if (/^(claude|opencode) exited with code/.test(err.message)) {
             if (++crashStreak >= 3) stopReason ??= "the agent crashed 3 times in a row — check `autosolve log <id>` on the latest runs";
@@ -137,7 +154,11 @@ program
         }
       });
     });
-    const summary = `${counts.done} done, ${counts.failed} failed, ${counts.blocked} blocked`;
+    const summary = Object.entries(counts).filter(([k, v]) => v || ["done", "failed"].includes(k)).map(([k, v]) => `${v} ${k}`).join(", ");
+    if (isStopping()) {
+      console.log(`\nsolve-all interrupted: ${summary}; ${total - attempted} issue(s) not started — re-run solve-all to continue.`);
+      return;
+    }
     if (stopReason) {
       console.log(`\nsolve-all STOPPED: ${stopReason}\n${summary}; ${total - attempted} issue(s) not started — re-run solve-all to continue.`);
       process.exitCode = 1;

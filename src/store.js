@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, rmSync, renameSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, rmSync, renameSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -90,15 +91,51 @@ export function updateRun(id, patch) {
 // was reused by an unrelated process, and pre-pid runs are judged on age alone.
 const MAX_RUN_MS = 6 * 60 * 60 * 1000;
 
-export function isAlive(run) {
-  if (Date.now() - Date.parse(run.startedAt) > MAX_RUN_MS) return false;
-  if (!run.pid) return Date.now() - Date.parse(run.startedAt) < 2 * 60 * 60 * 1000;
+function pidAlive(pid) {
   try {
-    process.kill(run.pid, 0);
+    process.kill(pid, 0);
     return true;
   } catch (err) {
     return err.code === "EPERM"; // exists, just not ours
   }
+}
+
+// Per-issue lock: a file created with O_EXCL ("wx"), holding the owner pid. A lock whose pid is
+// dead (crash, SIGKILL) is taken over. Returns a release function; throws an error with
+// .skipped = true if another live process is solving the issue.
+const LOCKS = join(DIR, "locks");
+export function claimIssue(ref) {
+  mkdirSync(LOCKS, { recursive: true });
+  const file = join(LOCKS, `${createHash("sha256").update(ref).digest("hex").slice(0, 16)}.lock`);
+  const me = JSON.stringify({ pid: process.pid, ref, at: new Date().toISOString() });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      writeFileSync(file, me, { flag: "wx" });
+      return () => { try { if (readFileSync(file, "utf8") === me) unlinkSync(file); } catch {} };
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      let holder = null;
+      try { holder = JSON.parse(readFileSync(file, "utf8")); } catch {}
+      if (holder?.pid && holder.pid !== process.pid && pidAlive(holder.pid)) {
+        const e = new Error(`${ref} is already being solved by process ${holder.pid}`);
+        e.skipped = true;
+        throw e;
+      }
+      if (holder?.pid === process.pid) {
+        const e = new Error(`${ref} is already being solved in this process`);
+        e.skipped = true;
+        throw e;
+      }
+      try { unlinkSync(file); } catch {} // stale (dead owner or unreadable): take it over
+    }
+  }
+  throw new Error(`could not take the lock for ${ref}`);
+}
+
+export function isAlive(run) {
+  if (Date.now() - Date.parse(run.startedAt) > MAX_RUN_MS) return false;
+  if (!run.pid) return Date.now() - Date.parse(run.startedAt) < 2 * 60 * 60 * 1000;
+  return pidAlive(run.pid);
 }
 
 // Ctrl-C, SIGKILL, OOM or a sleeping laptop skip solveIssue's catch, leaving runs stuck at
@@ -107,7 +144,7 @@ export function listRuns() {
   const runs = loadAll();
   for (const r of runs) {
     if (r.status === "running" && !isAlive(r)) {
-      Object.assign(r, { status: "failed", error: "interrupted: process exited before the run finished", finishedAt: new Date().toISOString() });
+      Object.assign(r, { status: "interrupted", error: "interrupted: process exited before the run finished", finishedAt: new Date().toISOString() });
       saveRun(r);
     }
   }
@@ -133,6 +170,20 @@ export function staleClones(days) {
     let st;
     try { st = statSync(path); } catch { continue; }
     if (st.isDirectory() && st.mtimeMs < cutoff) out.push({ path, name, status: run?.status ?? "orphan" });
+  }
+  return out;
+}
+
+// Clones left by solves that died without cleanup (SIGKILL, crash). A solve always deletes its
+// own clone, so a clone whose run is failed/interrupted/blocked (or has no run) is garbage at
+// any age. Clones of "done" runs are kept: resolve-conflicts may be using them.
+export function deadClones() {
+  const runs = new Map(listRuns().map((r) => [r.id, r]));
+  const out = [];
+  for (const name of readdirSync(workDir())) {
+    const run = runs.get(/-([0-9a-f]{8})$/.exec(name)?.[1]);
+    if (run && (run.status === "running" || run.status === "done")) continue;
+    out.push(join(workDir(), name));
   }
   return out;
 }

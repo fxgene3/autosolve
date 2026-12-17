@@ -35,8 +35,25 @@ test("updateRun on a missing run throws; ids are validated", () => {
   assert.equal(store.getRun("../etc"), undefined);
 });
 
-test("a dead running run is reaped to failed", () => {
+test("a dead running run is reaped to interrupted (not counted as a failure)", () => {
   const r = store.createRun({ repo: "o/r", issue: "o/r#9", branch: "b" });
   store.updateRun(r.id, { pid: 2 ** 22 + 12345 }); // no such pid
-  assert.equal(store.getRun(r.id).status, "failed");
+  assert.equal(store.getRun(r.id).status, "interrupted");
+});
+
+test("issue lock: a live holder blocks a second claim; a dead holder's lock is taken over", async () => {
+  const { spawn } = await import("node:child_process");
+  const url = JSON.stringify(new URL("../src/store.js", import.meta.url).href);
+  // Child takes the lock and holds it until killed.
+  const holder = spawn(process.execPath, ["--input-type=module", "-e",
+    `const s = await import(${url}); s.claimIssue("o/r#77"); console.log("held"); setInterval(() => {}, 1000);`],
+    { env: { ...process.env }, stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((r) => holder.stdout.once("data", r));
+  assert.throws(() => store.claimIssue("o/r#77"), (e) => e.skipped && /already being solved by process/.test(e.message));
+  holder.kill("SIGKILL");
+  await new Promise((r) => holder.once("close", r));
+  const release = store.claimIssue("o/r#77"); // dead owner: taken over
+  assert.throws(() => store.claimIssue("o/r#77"), (e) => e.skipped && /in this process/.test(e.message));
+  release();
+  store.claimIssue("o/r#77")(); // released: claimable again
 });

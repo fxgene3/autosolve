@@ -5,6 +5,7 @@ import * as gh from "./gh.js";
 import * as store from "./store.js";
 import { withRetry } from "./retry.js";
 import { sh, as, withoutGithubTokens } from "./exec.js";
+import { checkpoint, isStopping, track, killTree, InterruptedError } from "./lifecycle.js";
 
 // Fast by default: most of these issues are small, well-specified bugs, not architecture work.
 // Callers can still override with an explicit model for anything that looks gnarlier.
@@ -53,14 +54,18 @@ export function agentFor(model) {
   return model.includes("/") ? "opencode" : "claude";
 }
 
+// Claude Code gets the prompt on stdin: argv has an OS size limit (a long thread failed with
+// spawn E2BIG). opencode's stdin support is unverified, so it keeps argv; buildPrompt caps the
+// prompt well under Linux's 128 KB per-argument limit.
 function agentCommand(model, prompt) {
   if (agentFor(model) === "opencode") {
     return { cmd: "opencode", args: ["run", "--model", model, "--auto", "--archived", prompt] };
   }
   return {
     cmd: "claude",
+    stdin: prompt,
     args: [
-      "-p", prompt,
+      "-p",
       "--permission-mode", "acceptEdits",
       "--allowedTools", claudeAllow(ALLOWED_GIT),
       "--output-format", "text",
@@ -123,10 +128,30 @@ export function extractFileHints(text) {
   return hints;
 }
 
-function buildPrompt(issue, repo, number, { escalate = false } = {}) {
-  const body = issue.body || "";
+// Size caps. Real prompts peak around 15 KB; these only bite on pathological threads, and keep
+// the newest comments (usually the current state of the discussion).
+const MAX_BODY = 40_000;
+const MAX_COMMENT = 8_000;
+const MAX_COMMENTS_TOTAL = 40_000;
+
+const clip = (text, max) => (text.length > max ? `${text.slice(0, max)}\n[... truncated ${text.length - max} chars]` : text);
+
+export function capComments(comments) {
+  const out = [];
+  let total = 0;
+  for (const c of [...comments].reverse()) {
+    const body = clip(c.body || "", MAX_COMMENT);
+    if (total + body.length > MAX_COMMENTS_TOTAL) break;
+    total += body.length;
+    out.unshift({ ...c, body });
+  }
+  return { kept: out, dropped: comments.length - out.length };
+}
+
+export function buildPrompt(issue, repo, number, { escalate = false } = {}) {
+  const body = clip(issue.body || "", MAX_BODY);
   const hints = extractFileHints(body);
-  const comments = (issue.comments || []).filter((c) => !isNoiseComment(c));
+  const { kept: comments, dropped } = capComments((issue.comments || []).filter((c) => !isNoiseComment(c)));
 
   const explorationInstruction = hints.length
     ? "- Go straight to the files listed above first. Only broaden your search if they don't actually cover the issue."
@@ -138,7 +163,7 @@ function buildPrompt(issue, repo, number, { escalate = false } = {}) {
     hints.length ? `Files the report already points to:\n${hints.map((h) => `- ${h}`).join("\n")}` : "",
     `Issue body:\n${body || "(no description)"}`,
     comments.length
-      ? `Existing comments (technical only; application-queue noise removed):\n${comments.map((c) => `- ${c.author?.login ?? "someone"}: ${c.body}`).join("\n")}`
+      ? `Existing comments (technical only; application-queue noise removed${dropped ? `; ${dropped} older comment(s) omitted for length` : ""}):\n${comments.map((c) => `- ${c.author?.login ?? "someone"}: ${c.body}`).join("\n")}`
       : "",
     "",
     "Instructions:",
@@ -206,24 +231,53 @@ async function pickAccount(repo, number, account, log) {
   return fallback;
 }
 
-function runAgent(cmd, args, cloneDir, log) {
+// A hung agent used to block its lane forever (nothing timed it out). Default 30 min per pass.
+export function agentTimeoutMs() {
+  const min = Number(process.env.AUTOSOLVE_AGENT_TIMEOUT_MIN);
+  return (Number.isFinite(min) && min > 0 ? min : 30) * 60_000;
+}
+
+// Runs one agent process. Own process group (detached) so a timeout or Ctrl-C kills the agent's
+// subprocesses too; registered with lifecycle so Ctrl-C reaches it.
+export function runAgent(cmd, args, cloneDir, log, { stdin, timeoutMs = agentTimeoutMs() } = {}) {
+  checkpoint();
   return new Promise((resolve, reject) => {
     // PWD too, not just cwd: opencode takes its project dir from $PWD, so with only `cwd` it
     // edited and committed in whatever dir autosolve was launched from (seen in testing).
     // No GitHub tokens in the agent's env: it never needs them (the harness pushes).
-    const child = spawn(cmd, args, { cwd: cloneDir, env: { ...withoutGithubTokens(), PWD: cloneDir } });
+    const child = spawn(cmd, args, {
+      cwd: cloneDir,
+      env: { ...withoutGithubTokens(), PWD: cloneDir },
+      detached: true,
+      stdio: [stdin == null ? "ignore" : "pipe", "pipe", "pipe"],
+    });
+    track(child);
+    if (stdin != null) {
+      child.stdin.on("error", () => {}); // agent exiting early must not crash us with EPIPE
+      child.stdin.end(stdin);
+    }
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      log.write(`\n[harness] agent exceeded ${Math.round(timeoutMs / 1000)}s — killing it\n`);
+      killTree(child, "SIGTERM");
+      setTimeout(() => killTree(child, "SIGKILL"), 5000).unref();
+    }, timeoutMs);
     let tail = ""; // last few KB of output, to tell "blocked" apart from a real crash
     const keep = (chunk) => { tail = (tail + chunk).slice(-4096); };
     child.stdout.on("data", keep);
     child.stderr.on("data", keep);
     child.stdout.pipe(log, { end: false });
     child.stderr.pipe(log, { end: false });
-    child.on("error", reject);
-    child.on("close", (code) => {
+    child.on("error", (err) => { clearTimeout(timer); reject(err); });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (timedOut) return reject(new Error(`${cmd} timed out after ${Math.round(timeoutMs / 60_000)} min`));
+      if (isStopping()) return reject(new InterruptedError());
       if (code === 0) return resolve();
       const blocked = detectBlocked(tail);
       const last = lastLine(tail);
-      reject(blocked ? new ClaudeBlockedError(blocked) : new Error(`${cmd} exited with code ${code}${last ? `: ${last}` : ""}`));
+      reject(blocked ? new ClaudeBlockedError(blocked) : new Error(`${cmd} exited with code ${code ?? signal}${last ? `: ${last}` : ""}`));
     });
   });
 }
@@ -233,19 +287,31 @@ function runAgent(cmd, args, cloneDir, log) {
 // active account, so parallel solves for different accounts can't push as each other.
 export async function solveIssue(ref, { model, account } = {}) {
   const { repo, number } = parseIssueRef(ref);
-  const issue = await as(account, () => gh.viewIssue(repo, number));
-  if (issue.state !== "OPEN") {
-    throw new Error(`issue ${ref} is ${issue.state.toLowerCase()}, not open`);
-  }
+  checkpoint();
+  // One solver per issue across all autosolve processes on this machine. Two concurrent
+  // solve-alls could otherwise both run an agent and race to push the same branch.
+  const release = store.claimIssue(ref); // throws err.skipped if a live process holds it
 
   const branch = `autosolve/issue-${number}`;
-  const run = store.createRun({ repo, issue: ref, branch });
-  mkdirSync(store.logDir(), { recursive: true });
-  const log = createWriteStream(run.logPath, { flags: "a" });
+  let run, log;
+  try {
+    // Record the run before any network call: a failed issue fetch used to leave no trace in
+    // `runs`/`stats` (60 stress-test attempts produced 59 runs).
+    run = store.createRun({ repo, issue: ref, branch });
+    mkdirSync(store.logDir(), { recursive: true });
+    log = createWriteStream(run.logPath, { flags: "a" });
+  } catch (err) {
+    release();
+    throw err;
+  }
 
   let actingAccount = account ?? null;
   let cloneDir = null;
   try {
+    const issue = await as(account, () => gh.viewIssue(repo, number));
+    if (issue.state !== "OPEN") {
+      throw new Error(`issue ${ref} is ${issue.state.toLowerCase()}, not open`);
+    }
     actingAccount = await pickAccount(repo, number, account, log);
     return await as(actingAccount, async () => {
       const base = await gh.defaultBranch(repo);
@@ -269,6 +335,7 @@ export async function solveIssue(ref, { model, account } = {}) {
         return { ...run, status: "done", prUrl: existing, reused: true };
       }
 
+      checkpoint();
       cloneDir = join(store.workDir(), `${repo.replace("/", "__")}-${run.id}`);
       log.write(`[clone] ${pushRepo} -> ${cloneDir}\n`);
       await gh.cloneRepo(pushRepo, cloneDir);
@@ -283,9 +350,9 @@ export async function solveIssue(ref, { model, account } = {}) {
 
       const diffBaseRef = canPush ? base : `upstream/${base}`;
       async function runAgentPass(prompt, passModel) {
-        const { cmd, args } = agentCommand(passModel, prompt);
+        const { cmd, args, stdin } = agentCommand(passModel, prompt);
         if (cmd === "opencode") await prepareOpencode(cloneDir);
-        await runAgent(cmd, args, cloneDir, log);
+        await runAgent(cmd, args, cloneDir, log, { stdin });
 
         // Don't depend on the agent remembering to commit: stage and commit anything left dirty.
         // Non-fatal: if it fails, the agent's own commit may already hold the fix; diffStat decides.
@@ -342,8 +409,10 @@ export async function solveIssue(ref, { model, account } = {}) {
       return { ...run, status: "done", prUrl };
     });
   } catch (err) {
-    // "blocked" isn't a verdict on the issue: solve-all retries it, and it stays out of failure stats.
-    store.updateRun(run.id, { status: err.blocked ? "blocked" : "failed", error: err.message, actingAccount, finishedAt: new Date().toISOString() });
+    // "blocked" and "interrupted" aren't verdicts on the issue: solve-all retries them, and they
+    // stay out of failure stats.
+    const status = err.blocked ? "blocked" : err.interrupted ? "interrupted" : "failed";
+    store.updateRun(run.id, { status, error: err.message, actingAccount, finishedAt: new Date().toISOString() });
     log.write(`\n[error] ${err.message}\n`);
     throw err;
   } finally {
@@ -354,5 +423,6 @@ export async function solveIssue(ref, { model, account } = {}) {
     if (cloneDir) {
       try { store.removeDir(cloneDir); } catch {}
     }
+    release();
   }
 }

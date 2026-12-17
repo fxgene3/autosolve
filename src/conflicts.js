@@ -1,11 +1,11 @@
-import { spawn } from "node:child_process";
 import { existsSync, createWriteStream } from "node:fs";
 import { join } from "node:path";
 import * as gh from "./gh.js";
 import * as store from "./store.js";
 import { withRetry } from "./retry.js";
-import { sh, as, withoutGithubTokens } from "./exec.js";
-import { detectBlocked, lastLine, ClaudeBlockedError } from "./solve.js";
+import { sh, as } from "./exec.js";
+import { isStopping } from "./lifecycle.js";
+import { runAgent } from "./solve.js";
 
 // Conflict resolution gets the stronger model unconditionally — a wrong resolution silently
 // reintroduces a bug or breaks someone else's unrelated change, which is worse than being slow.
@@ -120,27 +120,13 @@ async function resolveOneLogged(run, repo, number, log, { attemptMerge }) {
       ].join("\n\n");
       log.write(`[prompt]\n${prompt}\n\n[claude output]\n`);
 
-      await new Promise((resolve, reject) => {
-        const child = spawn(
-          "claude",
-          ["-p", prompt, "--permission-mode", "acceptEdits", "--allowedTools", CONFLICT_ALLOW, "--output-format", "text", "--model", CONFLICT_MODEL],
-          // agents may trust $PWD over cwd; no GitHub tokens — the harness pushes, not the agent
-          { cwd: cloneDir, env: { ...withoutGithubTokens(), PWD: cloneDir } }
-        );
-        let tail = "";
-        const keep = (chunk) => { tail = (tail + chunk).slice(-4096); };
-        child.stdout.on("data", keep);
-        child.stderr.on("data", keep);
-        child.stdout.pipe(log, { end: false });
-        child.stderr.pipe(log, { end: false });
-        child.on("error", reject);
-        child.on("close", (code) => {
-          if (code === 0) return resolve();
-          const blocked = detectBlocked(tail);
-          const last = lastLine(tail);
-          reject(blocked ? new ClaudeBlockedError(blocked) : new Error(`claude exited with code ${code}${last ? `: ${last}` : ""}`));
-        });
-      });
+      await runAgent(
+        "claude",
+        ["-p", "--permission-mode", "acceptEdits", "--allowedTools", CONFLICT_ALLOW, "--output-format", "text", "--model", CONFLICT_MODEL],
+        cloneDir,
+        log,
+        { stdin: prompt }
+      );
 
       const stillConflicted = await sh("git", ["diff", "--name-only", "--diff-filter=U"], cloneDir);
       if (stillConflicted.trim()) {
@@ -228,11 +214,12 @@ export async function checkAllMergeStatus({ concurrency = 8 } = {}) {
 export async function resolveAllConflicts({ attemptMerge = false } = {}) {
   const results = [];
   for (const run of trackedRuns()) {
+    if (isStopping()) break;
     try {
       results.push(await resolveOne(run, { attemptMerge }));
     } catch (err) {
-      results.push({ ref: run.issue, outcome: "failed", reason: err.message });
-      if (err.blocked) break; // the agent can't run at all; every later PR would fail the same way
+      results.push({ ref: run.issue, outcome: err.interrupted ? "interrupted" : "failed", reason: err.message });
+      if (err.blocked || err.interrupted) break; // every later PR would fail the same way
     }
   }
   return results;

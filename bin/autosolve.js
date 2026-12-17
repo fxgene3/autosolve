@@ -5,7 +5,7 @@ import * as gh from "../src/gh.js";
 import * as store from "../src/store.js";
 import { solveIssue } from "../src/solve.js";
 import { startChat } from "../src/chat.js";
-import { validate, issuesCommentedBy, issuesAssignedTo, bulkSetAssignee } from "../src/assign.js";
+import { validate, planAssignments, applyPlan } from "../src/assign.js";
 import { connectedRepos, checkAllMergeStatus, resolveAllConflicts } from "../src/conflicts.js";
 import { installSignalHandlers, isStopping } from "../src/lifecycle.js";
 
@@ -256,41 +256,79 @@ program
     console.log(`Merged as ${result.maintainer}: ${result.out}`);
   });
 
+const ICON = { assign: "assign", unassign: "unassign", already: "already", skip: "skip", error: "ERROR" };
+
+function printPlan(plan) {
+  for (const i of plan) {
+    console.log(`  #${String(i.number).padEnd(6)} ${ICON[i.action].padEnd(9)} ${i.reason}${i.title ? `  — ${i.title.slice(0, 60)}` : ""}`);
+  }
+}
+
 async function assignAction(remove, repo, assignee, numbers, opts) {
   const err = validate(repo, assignee, numbers);
   if (err) return console.log(err);
-  let picked = numbers.map(Number);
-  const auto = remove ? opts.all : opts.fromComments;
-  if (auto) {
-    const found = remove ? await issuesAssignedTo(repo, assignee) : await issuesCommentedBy(repo, assignee);
-    for (const i of found) {
-      const others = i.assignees.map((a) => a.login).filter((l) => l.toLowerCase() !== assignee.toLowerCase());
-      console.log(`  #${i.number}  ${i.title}${others.length ? `  (also assigned: ${others.join(", ")})` : ""}`);
-    }
-    picked.push(...found.map((i) => i.number));
-  }
-  picked = [...new Set(picked)];
-  if (!picked.length) {
-    return console.log(auto ? `No matching open issues for ${assignee} in ${repo}.` : `Give issue numbers${remove ? " or --all" : " or --from-comments"}.`);
-  }
+  const auto = remove ? !!opts.all : !!opts.fromComments;
+  if (!numbers.length && !auto) return console.log(`Give issue numbers${remove ? " or --all" : " or --from-comments"}.`);
   const verb = remove ? "unassign" : "assign";
+  const includeAssigned = !!opts.includeAssigned;
+  const key = JSON.stringify({ verb, repo: repo.toLowerCase(), assignee: assignee.toLowerCase(), numbers: [...new Set(numbers.map(Number))].sort((a, b) => a - b), auto, includeAssigned });
+
+  const plan = await planAssignments(repo, assignee, numbers, { auto, remove, includeAssigned });
+  if (!plan.length) return console.log(`No matching issues for ${assignee} in ${repo}.`);
+  const counts = {};
+  for (const i of plan) counts[i.action] = (counts[i.action] || 0) + 1;
+  console.log(`${verb} ${assignee} in ${repo}: ${plan.length} issue(s) checked — ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ")}`);
+  printPlan(plan);
+  const errors = plan.filter((i) => i.action === "error");
+
   if (!opts.yes) {
-    return console.log(`Would ${verb} ${assignee} ${remove ? "from" : "to"} ${picked.length} issue(s) in ${repo}: ${picked.join(", ")}\nRe-run with --yes to do it.`);
+    store.savePlan(key, plan);
+    const n = counts[verb] || 0;
+    console.log(n ? `\nRe-run with --yes to ${verb} exactly these ${n} issue(s) (anything new since this preview is listed, not applied).` : `\nNothing to ${verb}.`);
+    if (errors.length) { console.log(`${errors.length} issue(s) could not be checked — re-run to retry them.`); process.exitCode = 1; }
+    return;
   }
-  const out = await bulkSetAssignee(repo, assignee, picked, {
+
+  // Apply only rows the human saw in the preview, if there was one.
+  const previous = store.loadPlan(key);
+  let toApply = plan;
+  if (previous) {
+    const approved = new Set(previous.items.filter((i) => i.action === verb).map((i) => i.number));
+    const unseen = plan.filter((i) => i.action === verb && !approved.has(i.number));
+    if (unseen.length) console.log(`\nNot in your preview, so NOT applied (run the preview again to include): ${unseen.map((i) => `#${i.number}`).join(", ")}`);
+    toApply = plan.filter((i) => i.action !== verb || approved.has(i.number));
+  } else {
+    console.log("\n(no saved preview for this command — applying the plan above)");
+  }
+  if (!toApply.some((i) => i.action === verb)) {
+    console.log(`Nothing to ${verb}.`);
+    if (errors.length) process.exitCode = 1;
+    return;
+  }
+
+  console.log("");
+  const out = await applyPlan(repo, assignee, toApply, {
     remove,
-    onResult: (r) => console.log(`#${r.number}  ${r.msg}`),
+    includeAssigned,
+    onResult: (r) => console.log(`  #${r.number}  ${r.msg}`),
   });
-  if (!out) return console.log(`None of your synced accounts have rights on ${repo} — can't ${verb}.`);
+  if (!out) {
+    process.exitCode = 1;
+    return console.log(`None of your synced accounts have rights on ${repo} — can't ${verb}.`);
+  }
+  store.dropPlan(key);
   const ok = out.results.filter((r) => r.ok).length;
-  console.log(`\n${ok}/${picked.length} ${verb}ed for ${assignee} (acting as ${out.maintainer}).`);
+  const failed = out.results.filter((r) => !r.ok);
+  console.log(`\n${ok}/${out.results.length} ${verb}ed for ${assignee} (acting as ${out.maintainer}).${failed.length ? ` ${failed.length} not done: ${failed.map((r) => `#${r.number}`).join(", ")}.` : ""}${errors.length ? ` ${errors.length} could not be checked.` : ""}`);
+  if (failed.length || errors.length) process.exitCode = 1;
 }
 
 program
   .command("assign <repo> <assignee> [numbers...]")
   .description("Bulk-assign issues to one user, acting as whichever synced account has rights on the repo, e.g. assign owner/repo alice 12 15 {20..29}")
-  .option("--from-comments", "also pick every open issue where the assignee commented asking to work on it")
-  .option("--yes", "confirm (assignees get notified)")
+  .option("--from-comments", "also pick every open issue where they asked to work on it (Wave application or a request comment)")
+  .option("--include-assigned", "also assign issues that already have someone else assigned")
+  .option("--yes", "apply what the last preview showed (assignees get notified)")
   .action((repo, assignee, numbers, opts) => assignAction(false, repo, assignee, numbers, opts));
 
 program

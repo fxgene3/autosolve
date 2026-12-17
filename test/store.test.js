@@ -57,3 +57,28 @@ test("issue lock: a live holder blocks a second claim; a dead holder's lock is t
   release();
   store.claimIssue("o/r#77")(); // released: claimable again
 });
+
+test("issue lock under contention: never two holders at once (12 processes racing)", async () => {
+  const { spawn } = await import("node:child_process");
+  const { mkdtempSync, appendFileSync, readFileSync } = await import("node:fs");
+  const url = JSON.stringify(new URL("../src/store.js", import.meta.url).href);
+  const logf = join(mkdtempSync(join(tmpdir(), "lockrace-")), "log");
+  const child = `const s = await import(${url}); const fs = await import("node:fs");
+    for (let i = 0; i < 30; i++) {
+      let rel; try { rel = s.claimIssue("o/r#race"); } catch (e) { if (!e.skipped) throw e; continue; }
+      fs.appendFileSync(${JSON.stringify(logf)}, "+" + process.pid + "\\n");
+      const t = Date.now() + 3; while (Date.now() < t) {}
+      fs.appendFileSync(${JSON.stringify(logf)}, "-" + process.pid + "\\n");
+      rel();
+    }`;
+  await Promise.all(Array.from({ length: 12 }, () => new Promise((res, rej) => {
+    const c = spawn(process.execPath, ["--input-type=module", "-e", child], { env: { ...process.env }, stdio: ["ignore", "ignore", "inherit"] });
+    c.on("close", (code) => (code === 0 ? res() : rej(new Error(`child exit ${code}`))));
+  })));
+  let holders = 0, max = 0, acquisitions = 0;
+  for (const line of readFileSync(logf, "utf8").split("\n").filter(Boolean)) {
+    if (line[0] === "+") { holders++; acquisitions++; max = Math.max(max, holders); } else holders--;
+  }
+  assert.ok(acquisitions > 0);
+  assert.equal(max, 1, `two processes held the lock at once (${acquisitions} acquisitions)`);
+});

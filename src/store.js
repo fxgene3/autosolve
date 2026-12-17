@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, rmSync, renameSync, unlinkSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, rmSync, renameSync, unlinkSync, linkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -100,36 +100,54 @@ function pidAlive(pid) {
   }
 }
 
-// Per-issue lock: a file created with O_EXCL ("wx"), holding the owner pid. A lock whose pid is
-// dead (crash, SIGKILL) is taken over. Returns a release function; throws an error with
-// .skipped = true if another live process is solving the issue.
+// Per-issue lock holding the owner pid. Created atomically with link(): the content is complete
+// before the lock exists (the earlier "wx" write created an empty file first, and a racing
+// process could read it empty, call it stale and take it — both then "held" the lock; seen as
+// an intermittent double solve under load). A lock whose owner is dead is taken over by
+// renaming it aside, so two processes can't both take over the same stale lock.
+// Returns a release function; throws an error with .skipped = true if a live process holds it.
 const LOCKS = join(DIR, "locks");
 export function claimIssue(ref) {
   mkdirSync(LOCKS, { recursive: true });
   const file = join(LOCKS, `${createHash("sha256").update(ref).digest("hex").slice(0, 16)}.lock`);
-  const me = JSON.stringify({ pid: process.pid, ref, at: new Date().toISOString() });
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      writeFileSync(file, me, { flag: "wx" });
-      return () => { try { if (readFileSync(file, "utf8") === me) unlinkSync(file); } catch {} };
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      let holder = null;
-      try { holder = JSON.parse(readFileSync(file, "utf8")); } catch {}
-      if (holder?.pid && holder.pid !== process.pid && pidAlive(holder.pid)) {
-        const e = new Error(`${ref} is already being solved by process ${holder.pid}`);
-        e.skipped = true;
-        throw e;
+  const me = JSON.stringify({ pid: process.pid, ref, nonce: randomUUID(), at: new Date().toISOString() });
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmp, me);
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        linkSync(tmp, file);
+        return () => { try { if (readFileSync(file, "utf8") === me) unlinkSync(file); } catch {} };
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
       }
+      let raw = null;
+      try { raw = readFileSync(file, "utf8"); } catch { continue; } // released meanwhile: retry
+      let holder = null;
+      try { holder = JSON.parse(raw); } catch {}
       if (holder?.pid === process.pid) {
         const e = new Error(`${ref} is already being solved in this process`);
         e.skipped = true;
         throw e;
       }
-      try { unlinkSync(file); } catch {} // stale (dead owner or unreadable): take it over
+      if (holder?.pid && pidAlive(holder.pid)) {
+        const e = new Error(`${ref} is already being solved by process ${holder.pid}`);
+        e.skipped = true;
+        throw e;
+      }
+      // Dead owner (or unreadable): move it aside atomically, and only proceed if what we moved
+      // is the lock we judged stale — otherwise we grabbed someone's fresh lock: put it back.
+      const aside = `${file}.stale.${process.pid}.${randomUUID().slice(0, 8)}`;
+      try { renameSync(file, aside); } catch { continue; }
+      let movedRaw = null;
+      try { movedRaw = readFileSync(aside, "utf8"); } catch {}
+      if (movedRaw === raw) unlinkSync(aside);
+      else { try { linkSync(aside, file); } catch {} try { unlinkSync(aside); } catch {} }
     }
+    throw new Error(`could not take the lock for ${ref}`);
+  } finally {
+    try { unlinkSync(tmp); } catch {}
   }
-  throw new Error(`could not take the lock for ${ref}`);
 }
 
 export function isAlive(run) {
@@ -209,4 +227,30 @@ export function workDir() {
   const dir = join(DIR, "work");
   mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+// ---- Assignment previews ----------------------------------------------------------------------
+// `assign ... ` (no --yes) saves its plan; `assign ... --yes` applies only what that preview
+// showed, so nothing the human didn't see gets assigned (applications can arrive in between).
+const PLANS = join(DIR, "plans");
+const PLAN_TTL_MS = 24 * 60 * 60 * 1000;
+const planFile = (key) => join(PLANS, `${createHash("sha256").update(key).digest("hex").slice(0, 16)}.json`);
+
+export function savePlan(key, items) {
+  mkdirSync(PLANS, { recursive: true });
+  writeAtomic(planFile(key), JSON.stringify({ key, savedAt: new Date().toISOString(), items }, null, 2));
+}
+
+export function loadPlan(key) {
+  try {
+    const p = JSON.parse(readFileSync(planFile(key), "utf8"));
+    if (p.key !== key || Date.now() - Date.parse(p.savedAt) > PLAN_TTL_MS) return null;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+export function dropPlan(key) {
+  try { unlinkSync(planFile(key)); } catch {}
 }

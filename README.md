@@ -20,11 +20,20 @@ Assigned GitHub issues → pull requests. Each solve clones the repo (forking if
 | `autosolve pr-status` | live state of every tracked PR |
 | `autosolve resolve-conflicts [--merge]` | merge the base branch into conflicting PRs (agent resolves) |
 | `autosolve merge owner/repo N --yes` | merge as whichever of your accounts has rights |
-| `autosolve assign` / `unassign owner/repo user [N...] [--yes]` | bulk (un)assign; preview without `--yes` |
+| `autosolve assign owner/repo user [N...] [--from-comments] [--include-assigned] [--yes]` | bulk assign; see below |
+| `autosolve unassign owner/repo user [N...] [--all] [--yes]` | bulk unassign |
 | `autosolve clean [--days N] [--yes]` | delete stale clone dirs |
 | `autosolve chat` | REPL over the above; with `ANTHROPIC_API_KEY`, plain English. Never merges or assigns itself: it prints the command for you to run |
 
 Models: `--model claude-sonnet-5-5` runs Claude Code; anything with a slash (`opencode-go/deepseek-v4-pro`) runs opencode. Default: `$AUTOSOLVE_MODEL`, else `claude-haiku-5-5` with one escalation to `claude-sonnet-5-5` if it makes no changes.
+
+## Assigning contributors
+
+`autosolve assign owner/repo alice --from-comments` previews a decision for every issue alice has commented on: `assign`, `already`, `skip` (with the reason) or `ERROR`. Re-run with `--yes` to apply **exactly the rows that preview showed**. Applications that arrived since are listed, not applied. Issues that changed (closed, or taken by someone else) are re-checked right before the write and left alone.
+
+- **What counts as asking:** a Drips Wave application (definitive), or a comment matching request phrasing ("can I take this", "I'd love to work on this", "please assign me", `/assign`, …). The matched words show in the preview so you can check them. Quoted text and code don't count.
+- **Skipped by default:** issues already assigned to someone else (`--include-assigned` to add anyway), issues with 10 assignees (GitHub's limit), closed issues, PRs, and people GitHub would silently refuse (never commented, no repo access).
+- **Precision:** new comments are found through the REST comment list as well as search, because search lags. Unassign uses the REST issue list. A rate-limited read is retried or shown as `ERROR`, never dropped silently. Each write adds or removes one person (it doesn't replace the list) and is checked against GitHub's response. Rate limits are waited out (minutes, not seconds). Any failure or unreadable issue exits non-zero.
 
 ## How accounts work
 
@@ -55,4 +64,4 @@ Run statuses: `running`, `done`, `failed`, `blocked` (agent can't run: usage lim
 
 ## Tests
 
-`npm test` (~20 s): unit tests, plus end-to-end tests (`test/e2e.test.js`) that run the real CLI against a fake GitHub: a fake `gh` and `claude` on `PATH`, and local bare repos via git `insteadOf`, so nothing touches github.com. Scenarios: fork and direct-push solves, PR reuse, every gh call failing once, out of credits, a hung agent, Ctrl-C mid-batch, two concurrent `solve-all`s, and a huge issue thread.
+`npm test` (~20 s): unit tests, plus end-to-end tests (`test/e2e.test.js`) that run the real CLI against a fake GitHub: a fake `gh` and `claude` on `PATH`, and local bare repos via git `insteadOf`, so nothing touches github.com. An assignment scenario (`test/e2e/assign-world.js`) covers 32 issues with known correct outcomes, including search lag, look-alike comments, taken/full/closed issues, PRs and rate limits. Solve scenarios: fork and direct-push solves, PR reuse, every gh call failing once, out of credits, a hung agent, Ctrl-C mid-batch, two concurrent `solve-all`s, and a huge issue thread.

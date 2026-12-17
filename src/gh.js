@@ -1,4 +1,4 @@
-import { withRetry, isTransient } from "./retry.js";
+import { withRetry, isTransient, isRetryable } from "./retry.js";
 import { sh, as, currentAccount } from "./exec.js";
 
 // Read-only gh commands get automatic retry on network flakes. Under a 5% flake rate, 16 of 60
@@ -11,7 +11,7 @@ const isReadOnly = (args) => READ_ONLY.has(args[0]) || READ_ONLY.has(`${args[0]}
 const run = (args, { cwd } = {}) => {
   const once = () => sh("gh", args, cwd);
   if (!isReadOnly(args) || args.includes("--method") || args.includes("-X")) return once();
-  return withRetry(once, { attempts: 4, label: `gh ${args.slice(0, 2).join(" ")}`, retryIf: isTransient });
+  return withRetry(once, { attempts: 4, label: `gh ${args.slice(0, 2).join(" ")}`, retryIf: isRetryable });
 };
 const git = (args, cwd) => sh("git", args, cwd);
 
@@ -26,12 +26,59 @@ export async function assignees(repo, number) {
   return out.split("\n").filter(Boolean);
 }
 
-export async function editAssignee(repo, number, login, { remove = false } = {}) {
-  const flag = remove ? "--remove-assignee" : "--add-assignee";
-  await withRetry(() => run(["issue", "edit", String(number), "--repo", repo, flag, login]), {
-    label: `${remove ? "unassign" : "assign"} ${repo}#${number}`,
-    attempts: 3,
-  });
+// Add or remove ONE assignee via REST (POST/DELETE /issues/{n}/assignees). Unlike
+// `gh issue edit`, which sends a full replacement list (current + new) and so can overwrite a
+// change made in between, this only touches `login`. Returns the issue's assignees afterwards,
+// straight from GitHub's response: no separate read-back needed.
+export async function changeAssignee(repo, number, login, { remove = false, onWait } = {}) {
+  const out = await withRetry(
+    () => run(["api", `repos/${repo}/issues/${number}/assignees`, "-X", remove ? "DELETE" : "POST", "-f", `assignees[]=${login}`, "--jq", "[.assignees[].login]"]),
+    { attempts: 5, label: `${remove ? "unassign" : "assign"} ${repo}#${number}`, retryIf: isRetryable, onWait }
+  );
+  return JSON.parse(out || "[]");
+}
+
+// One issue with everything needed to decide on it. `url` tells PRs apart: gh issue view
+// happily accepts PR numbers.
+export async function viewForAssign(repo, number) {
+  const out = await run(["issue", "view", String(number), "--repo", repo, "--json", "number,title,state,assignees,comments,url"]);
+  const i = JSON.parse(out);
+  return { ...i, assignees: (i.assignees || []).map((a) => a.login), isPR: /\/pull\/\d+$/.test(i.url || "") };
+}
+
+// Issue numbers `login` commented on since `sinceIso`, from the repo-wide comment list (REST,
+// no search index, so no lag). Covers the window where search hasn't indexed new comments yet.
+export async function issuesCommentedSince(repo, login, sinceIso) {
+  const out = await run([
+    "api", `repos/${repo}/issues/comments?since=${encodeURIComponent(sinceIso)}&per_page=100`, "--paginate",
+    "--jq", ".[] | [(.issue_url | split(\"/\") | last | tonumber), .user.login] | @tsv",
+  ]);
+  const nums = new Set();
+  for (const line of out.split("\n").filter(Boolean)) {
+    const [n, who] = line.split("\t");
+    if (who?.toLowerCase() === login.toLowerCase()) nums.add(Number(n));
+  }
+  return [...nums];
+}
+
+// Open issues (not PRs) currently assigned to `login`, via REST list: consistent, unlike search.
+export async function openIssuesAssignedTo(repo, login) {
+  const out = await run([
+    "api", `repos/${repo}/issues?state=open&assignee=${encodeURIComponent(login)}&per_page=100`, "--paginate",
+    "--jq", ".[] | select(.pull_request == null) | [.number, .title] | @tsv",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => { const [n, ...t] = l.split("\t"); return { number: Number(n), title: t.join("\t") }; });
+}
+
+// true/false if `login` has access to `repo` (needs push rights to ask); null if unknown.
+export async function isCollaborator(repo, login) {
+  try {
+    await run(["api", `repos/${repo}/collaborators/${login}`, "--silent"]);
+    return true;
+  } catch (err) {
+    if (/HTTP 404|Not Found|is not a user/i.test(err.message)) return false;
+    return null;
+  }
 }
 
 // Open issues (not PRs) in one repo matching extra `gh search issues` filters.

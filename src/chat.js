@@ -104,14 +104,15 @@ export async function runTool(name, input, { startSolve = solveIssue } = {}) {
       const numbers = input.numbers || [];
       const err = assign.validate(repo, assignee, numbers);
       if (err) return err;
-      const found = remove
-        ? input.all ? await assign.issuesAssignedTo(repo, assignee) : []
-        : input.from_comments ? await assign.issuesCommentedBy(repo, assignee) : [];
-      const picked = [...new Set([...numbers.map(Number), ...found.map((i) => i.number)])];
-      if (!picked.length) return "no matching issues";
-      const listing = found.map((i) => `#${i.number} ${i.title}`).join("\n");
-      const cmd = `autosolve ${remove ? "unassign" : "assign"} ${repo} ${assignee} ${picked.join(" ")} --yes`;
-      return `PREVIEW (nothing changed): ${remove ? "unassign" : "assign"} ${assignee} on ${repo} issues ${picked.join(", ")}\n${listing}\nTo apply, run:\n  ${cmd}`;
+      const auto = remove ? !!input.all : !!input.from_comments;
+      if (!numbers.length && !auto) return "give issue numbers, or from_comments/all";
+      const verb = remove ? "unassign" : "assign";
+      const plan = await assign.planAssignments(repo, assignee, numbers, { auto, remove });
+      const picked = plan.filter((i) => i.action === verb).map((i) => i.number);
+      const lines = plan.map((i) => `#${i.number} ${i.action}: ${i.reason}`).join("\n");
+      const flag = auto ? (remove ? " --all" : " --from-comments") : "";
+      const cmd = `autosolve ${verb} ${repo} ${assignee} ${numbers.join(" ")}${flag}`.replace(/\s+/g, " ");
+      return `PREVIEW (nothing changed): ${picked.length} to ${verb}\n${lines}\nTo review and apply, run:\n  ${cmd}\n  ${cmd} --yes`;
     }
     default:
       return `unknown tool ${name}`;

@@ -33,6 +33,38 @@ const [a0, a1] = args;
 if (a0 === "auth" && a1 === "status") out({ hosts: { "github.com": LOGINS.map((l, i) => ({ login: l, state: "success", active: i === 0, host: "github.com" })) } });
 if (a0 === "auth" && a1 === "token") { const u = opt("-u"); if (!LOGINS.includes(u)) die(`no oauth token found for ${u}`); out("tok-" + u); }
 if (a0 === "api" && a1 === "user") out(me);
+// ---- REST routes used by assignment (path is always args[1]) ----
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/assignees$/.test(a1)) {
+  const [, o, r, , n] = a1.split("/"); const method = opt("-X") || "GET";
+  const who = args.filter((x, i) => args[i - 1] === "-f").map((x) => x.replace(/^assignees\[\]=/, ""));
+  rateLimitEdits();
+  const after = locked((st) => applyAssign(st, `${o}/${r}`, n, method === "POST" ? who : [], method === "DELETE" ? who : []));
+  out(after);
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/comments\?/.test(a1)) {
+  const [o, r] = a1.split("/").slice(1, 3); const since = Date.parse(decodeURIComponent(/since=([^&]+)/.exec(a1)?.[1] || "1970-01-01"));
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const lines = [];
+  for (const [k, i] of Object.entries(st.issues)) {
+    if (!k.startsWith(`${o}/${r}#`)) continue;
+    for (const c of i.comments || []) {
+      const at = c.fresh ? Date.now() - 60_000 : Date.now() - 30 * 864e5;
+      if (at >= since) lines.push(`${k.split("#")[1]}\t${c.author?.login}`);
+    }
+  }
+  out(lines.join("\n"));
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\?/.test(a1)) {
+  const [o, r] = a1.split("/").slice(1, 3); const who = decodeURIComponent(/assignee=([^&]+)/.exec(a1)?.[1] || "");
+  const st = JSON.parse(fs.readFileSync(S, "utf8"));
+  out(Object.entries(st.issues).filter(([k, i]) => k.startsWith(`${o}/${r}#`) && !i.isPR && i.state === "OPEN" && i.assignees.includes(who))
+    .map(([k, i]) => `${k.split("#")[1]}\t${i.title}`).join("\n"));
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/collaborators\/[^/]+$/.test(a1)) {
+  const [o, r, , login] = a1.split("/").slice(1); const st = JSON.parse(fs.readFileSync(S, "utf8"));
+  if (!(st.repos[`${o}/${r}`]?.push || []).includes(me)) die("HTTP 403: Must have push access to view repository collaborators.");
+  if ((st.repos[`${o}/${r}`]?.push || []).includes(login)) out("");
+  die("HTTP 404: Not Found");
+}
 if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/branches\//.test(a1)) {
   const [, o, r, , ...b] = a1.split("/");
   try { const sha = execFileSync("git", ["ls-remote", bare(`${o}/${r}`), `refs/heads/${b.join("/")}`], { encoding: "utf8" }).split("\t")[0]; if (sha) out(sha); } catch {}
@@ -49,13 +81,18 @@ if (a0 === "api" && /^repos\//.test(a1)) {
 }
 if (a0 === "issue" && a1 === "view") {
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const key = `${opt("--repo")}#${args[2]}`; const is = st.issues[key];
-  if (!is) die(`GraphQL: Could not resolve to an issue with the number of ${args[2]}.`);
+  if (!is) die(`GraphQL: Could not resolve to an issue or pull request with the number of ${args[2]}.`);
+  viewRateLimit(args[2]);
   if (opt("--jq") === ".assignees[].login") out(is.assignees.join("\n"));
-  out({ title: is.title, body: is.body, comments: is.comments || [], url: `https://github.com/${opt("--repo")}/issues/${args[2]}`, state: is.state, assignees: is.assignees.map((login) => ({ login })) });
+  // like real gh: PR numbers are accepted too (state OPEN/MERGED/CLOSED)
+  out({ number: Number(args[2]), title: is.title, body: is.body, comments: (is.comments || []).map(({ fresh, ...c }) => c), url: `https://github.com/${opt("--repo")}/${is.isPR ? "pull" : "issues"}/${args[2]}`, state: is.state, assignees: is.assignees.map((login) => ({ login })) });
 }
 if (a0 === "search" && a1 === "issues") {
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const who = opt("--assignee"); const login = who === "@me" ? me : who;
-  out(Object.entries(st.issues).filter(([, i]) => i.state === "OPEN" && i.assignees.includes(login)).map(([k, i]) => {
+  const commenter = opt("--commenter"); const repoF = opt("--repo"); const state = (opt("--state") || "open").toUpperCase();
+  out(Object.entries(st.issues).filter(([k, i]) => !i.isPR && i.state === state && (!repoF || k.startsWith(repoF + "#"))
+      && (commenter ? (i.comments || []).some((c) => c.author?.login === commenter && !c.fresh) : i.assignees.includes(login))
+      && !(i.freshAssign && !commenter)).map(([k, i]) => {
     const [repo, n] = k.split("#"); return { repository: { nameWithOwner: repo }, number: Number(n), title: i.title, url: "", updatedAt: "", labels: [], assignees: i.assignees.map((l) => ({ login: l })) };
   }));
 }
@@ -101,5 +138,41 @@ if (a0 === "pr" && a1 === "view") {
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const p = st.prs.find((x) => x.repo === opt("--repo") && x.number === Number(args[2]));
   if (!p) die("GraphQL: Could not resolve to a PullRequest");
   out({ state: p.state, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", url: p.url, baseRefName: "main", headRefName: p.branch, headRepositoryOwner: { login: p.headOwner }, mergedBy: null, title: p.title });
+}
+
+// ---- assignment model (GitHub rules): assignable = push access or commented on the issue;
+// others are silently ignored; max 10 assignees; search can't see comments marked fresh
+// (index lag). Rate limits are injected via FAKEGH_EDIT_RATE (edits per window before 403s)
+// and FAKEGH_VIEW_RATELIMIT (issue numbers whose first 2 reads 403).
+function canAssign(st, repo, issue, login) {
+  return (st.repos[repo]?.push || []).includes(login) || (issue.comments || []).some((c) => c.author?.login === login);
+}
+function applyAssign(st, repo, n, add, remove) {
+  const is = st.issues[`${repo}#${n}`];
+  if (!is) die(`GraphQL: Could not resolve to an issue or pull request with the number of ${n}.`);
+  for (const l of remove) is.assignees = is.assignees.filter((a) => a.toLowerCase() !== l.toLowerCase());
+  for (const l of add) if (!is.assignees.includes(l) && is.assignees.length < 10 && canAssign(st, repo, is, l)) is.assignees.push(l);
+  return is.assignees;
+}
+function rateLimitEdits() {
+  const lim = Number(process.env.FAKEGH_EDIT_RATE || 0);
+  if (!lim) return;
+  const f = path.join(FAKE, "edit-times"); const now = Date.now(); const win = Number(process.env.FAKEGH_EDIT_WINDOW_MS || 3000);
+  const times = (fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map(Number) : []).filter((t) => now - t < win);
+  if (times.length >= lim) die("HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.");
+  times.push(now); fs.writeFileSync(f, times.join("\n"));
+}
+function viewRateLimit(n) {
+  const list = String(process.env.FAKEGH_VIEW_RATELIMIT || "").split(",").filter(Boolean);
+  if (!list.includes(String(n))) return;
+  const f = path.join(FAKE, `viewrl-${n}`); const c = fs.existsSync(f) ? Number(fs.readFileSync(f, "utf8")) : 0;
+  fs.writeFileSync(f, String(c + 1));
+  if (c < 2) die("HTTP 403: API rate limit exceeded for user ID 1.");
+}
+if (a0 === "issue" && a1 === "edit") {
+  rateLimitEdits();
+  const repo = opt("--repo"), n = args[2];
+  locked((st) => applyAssign(st, repo, n, opt("--add-assignee") ? [opt("--add-assignee")] : [], opt("--remove-assignee") ? [opt("--remove-assignee")] : []));
+  out(`https://github.com/${repo}/issues/${n}`);
 }
 die("fake gh: unsupported " + args.join(" "));

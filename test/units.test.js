@@ -63,3 +63,21 @@ test("parsers and validators", () => {
   assert.match(validate("o/r", "bad login!", []), /invalid/);
   assert.deepEqual(extractFileHints("see `src/a.js:10` and src/a.js:10 and lib/b.ts"), ["src/a.js:10", "lib/b.ts"]);
 });
+
+test("request detection: real phrasings in, look-alikes out", async () => {
+  const { classifyComment } = await import("../src/assign.js");
+  const yes = [
+    "I would be happy to handle this issue.", "Hi! I'd love to take on this issue.", "Can I take this one?",
+    "Let me work on this please", "I'm interested in this, could you assign me?", "please assign", "/assign",
+    "I'd like to work on this", "Could I pick this up?", "I'm available to work on this.", "May I be assigned?",
+    "Hi, I’d like to take this issue", "I am interested in working on this", "I'll take this",
+  ];
+  const no = [
+    "The bug is in the assignment of `x` in parser.js, line 40.", "You can apply this patch to fix it.",
+    "Thanks for assigning this to bob!", "I'll take a look at the logs", "Who is assigned here?",
+    "> I'd like to work on this\nSame question as above", "This works on it's own", "```\nassign me\n```",
+  ];
+  for (const t of yes) assert.ok(classifyComment(t), `should match: ${t}`);
+  for (const t of no) assert.equal(classifyComment(t), null, `should not match: ${t}`);
+  assert.equal(classifyComment("<!-- wave:application-id:abc -->").kind, "wave");
+});

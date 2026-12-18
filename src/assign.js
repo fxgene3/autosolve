@@ -266,9 +266,15 @@ export function resolveNames(names, commenters) {
     const exact = commenters.find((c) => same(c, name));
     if (exact) return { name, login: exact };
     const n = norm(name);
+    // Tight: a few extra characters ("Dev-kiki" → "dev-kiki0").
     const near = commenters.filter((c) => { const k = norm(c); return n.length >= 3 && k.startsWith(n) && k.length - n.length <= 3; });
     if (near.length === 1) return { name, login: near[0], note: `closest match for "${name}"` };
-    return { name, login: null, note: near.length ? `ambiguous: ${near.join(", ")}` : "no comment by that name in this repo" };
+    if (near.length) return { name, login: null, note: `ambiguous: ${near.join(", ")}` };
+    // Loose: people shorten logins with long suffixes ("Anthoniamomodu" → "anthoniamomodu52-hash").
+    // Only for names of 6+ characters, and only when exactly one commenter starts with it.
+    const prefix = n.length >= 6 ? commenters.filter((c) => norm(c).startsWith(n)) : [];
+    if (prefix.length === 1) return { name, login: prefix[0], note: `prefix match for "${name}" — check it's the right person` };
+    return { name, login: null, note: prefix.length ? `ambiguous: ${prefix.join(", ")}` : "no comment by that name in this repo" };
   });
 }
 

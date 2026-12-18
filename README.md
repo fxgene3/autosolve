@@ -45,7 +45,7 @@ autosolve assign-many owner/repo alice Bob carol --yes  # apply exactly that pre
 ```
 
 One pass over the repo's comments; each issue is read once.
-- **Names** are matched to real commenters, case-insensitively. A unique near match is used and shown ("Dev-kiki → dev-kiki0"). Unknown or ambiguous names are listed and make the run exit non-zero.
+- **Names** are matched to real commenters, case-insensitively. A unique near match is used and shown ("Dev-kiki → dev-kiki0"). Failing that, a name of 6+ characters that begins exactly one commenter's login is used and flagged to check ("Anthoniamomodu → anthoniamomodu52-hash"). Unknown or ambiguous names are listed and make the run exit non-zero.
 - **Contested issues:** when several listed people applied for the same issue, the earliest applicant gets it and the others are shown as skipped.
 - **Other applicants** who aren't on the list are shown per issue, so the choice is visible.
 

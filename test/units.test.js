@@ -81,3 +81,19 @@ test("request detection: real phrasings in, look-alikes out", async () => {
   for (const t of no) assert.equal(classifyComment(t), null, `should not match: ${t}`);
   assert.equal(classifyComment("<!-- wave:application-id:abc -->").kind, "wave");
 });
+
+test("resolveNames: exact, tight, prefix, ambiguous, too short", async () => {
+  const { resolveNames } = await import("../src/assign.js");
+  const commenters = ["dev-kiki0", "anthoniamomodu52-hash", "johnsaviour56-ship-it", "johnsmith", "samuelisi", "samuelisiguzor-x", "smartdev-stack-1", "smartdevteam99"];
+  const r = Object.fromEntries(resolveNames(["Dev-kiki", "Anthoniamomodu", "johnsaviour", "john", "samuelisi", "smartdev", "nobody"], commenters).map((x) => [x.name, x]));
+  assert.equal(r["Dev-kiki"].login, "dev-kiki0");
+  assert.match(r["Dev-kiki"].note, /closest match/);
+  assert.equal(r.Anthoniamomodu.login, "anthoniamomodu52-hash");
+  assert.match(r.Anthoniamomodu.note, /prefix match .* check/);
+  assert.equal(r.johnsaviour.login, "johnsaviour56-ship-it");
+  assert.equal(r.john.login, null); // under 6 chars: no loose match
+  assert.equal(r.samuelisi.login, "samuelisi"); // exact wins over longer prefix matches
+  assert.equal(r.smartdev.login, null);
+  assert.match(r.smartdev.note, /ambiguous: smartdev-stack-1, smartdevteam99/);
+  assert.equal(r.nobody.login, null);
+});

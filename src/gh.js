@@ -41,9 +41,9 @@ export async function changeAssignee(repo, number, login, { remove = false, onWa
 // One issue with everything needed to decide on it. `url` tells PRs apart: gh issue view
 // happily accepts PR numbers.
 export async function viewForAssign(repo, number) {
-  const out = await run(["issue", "view", String(number), "--repo", repo, "--json", "number,title,state,assignees,comments,url"]);
+  const out = await run(["issue", "view", String(number), "--repo", repo, "--json", "number,title,state,assignees,comments,url,labels"]);
   const i = JSON.parse(out);
-  return { ...i, assignees: (i.assignees || []).map((a) => a.login), isPR: /\/pull\/\d+$/.test(i.url || "") };
+  return { ...i, assignees: (i.assignees || []).map((a) => a.login), labels: (i.labels || []).map((l) => l.name), isPR: /\/pull\/\d+$/.test(i.url || "") };
 }
 
 // Issue numbers `login` commented on since `sinceIso`, from the repo-wide comment list (REST,
@@ -61,6 +61,35 @@ export async function issuesCommentedSince(repo, login, sinceIso) {
   return [...nums];
 }
 
+// Every (issue, commenter, time) in a repo, from the REST comment list: one paginated pass,
+// no search index. Used to plan a whole list of contributors at once.
+export async function repoComments(repo, sinceIso = "1970-01-01T00:00:00Z") {
+  const out = await run([
+    "api", `repos/${repo}/issues/comments?since=${encodeURIComponent(sinceIso)}&per_page=100`, "--paginate",
+    "--jq", ".[] | [(.issue_url | split(\"/\") | last | tonumber), .user.login, .created_at] | @tsv",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => { const [n, login, at] = l.split("\t"); return { number: Number(n), login, at }; });
+}
+
+// Comments on one issue since a time (REST): how Drips' replies are read after a write.
+export async function issueCommentsSince(repo, number, sinceIso) {
+  const out = await run([
+    "api", `repos/${repo}/issues/${number}/comments?since=${encodeURIComponent(sinceIso)}&per_page=100`,
+    "--jq", ".[] | {login: .user.login, body: .body, at: .created_at}",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}
+
+// Open issues in an organization assigned to `login` that carry a label matching `labelRe`
+// (Wave issues). Search, so it can lag by minutes; callers union it with the local log.
+export async function orgIssuesAssigned(org, login) {
+  const out = await run([
+    "search", "issues", "--owner", org, "--assignee", login, "--state", "open",
+    "--limit", "200", "--json", "number,repository,labels",
+  ]);
+  return JSON.parse(out || "[]").map((i) => ({ repo: i.repository.nameWithOwner, number: i.number, labels: (i.labels || []).map((l) => l.name) }));
+}
+
 // Open issues (not PRs) currently assigned to `login`, via REST list: consistent, unlike search.
 export async function openIssuesAssignedTo(repo, login) {
   const out = await run([
@@ -68,6 +97,15 @@ export async function openIssuesAssignedTo(repo, login) {
     "--jq", ".[] | select(.pull_request == null) | [.number, .title] | @tsv",
   ]);
   return out.split("\n").filter(Boolean).map((l) => { const [n, ...t] = l.split("\t"); return { number: Number(n), title: t.join("\t") }; });
+}
+
+// Every open issue (not PR) in a repo that has any assignee, with labels. For `wave-due`.
+export async function openAssignedIssues(repo) {
+  const out = await run([
+    "api", `repos/${repo}/issues?state=open&assignee=*&per_page=100`, "--paginate",
+    "--jq", ".[] | select(.pull_request == null) | {number, title, assignees: [.assignees[].login], labels: [.labels[].name]}",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
 }
 
 // Who last removed `login` from an issue (e.g. "drips-wave[bot]"), from the issue's events.

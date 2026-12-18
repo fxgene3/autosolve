@@ -5,7 +5,8 @@ import * as gh from "../src/gh.js";
 import * as store from "../src/store.js";
 import { solveIssue } from "../src/solve.js";
 import { startChat } from "../src/chat.js";
-import { validate, planAssignments, applyPlan } from "../src/assign.js";
+import { validate, planAssignments, applyPlan, planMany, waveCap } from "../src/assign.js";
+import * as wave from "../src/wave.js";
 import { connectedRepos, checkAllMergeStatus, resolveAllConflicts } from "../src/conflicts.js";
 import { installSignalHandlers, isStopping } from "../src/lifecycle.js";
 
@@ -256,12 +257,21 @@ program
     console.log(`Merged as ${result.maintainer}: ${result.out}`);
   });
 
+const same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
 const ICON = { assign: "assign", unassign: "unassign", already: "already", skip: "skip", error: "ERROR" };
 
-function printPlan(plan) {
+function printPlan(plan, { withLogin = false } = {}) {
   for (const i of plan) {
-    console.log(`  #${String(i.number).padEnd(6)} ${ICON[i.action].padEnd(9)} ${i.reason}${i.title ? `  — ${i.title.slice(0, 60)}` : ""}`);
+    const who = withLogin ? `${i.login.padEnd(16)} ` : "";
+    console.log(`  ${who}#${String(i.number).padEnd(6)} ${ICON[i.action].padEnd(9)} ${i.wave ? "[Wave] " : ""}${i.reason}${i.title ? `  — ${i.title.slice(0, 60)}` : ""}`);
   }
+}
+
+// Every change goes to ~/.autosolve/assign-log.jsonl, grouped by batch for `assign-undo`.
+function logResults(batch, repo, verb, maintainer, results) {
+  store.appendAssignLog(results.filter((r) => r.number != null).map((r) => ({
+    at: new Date().toISOString(), batch, repo, number: r.number, login: r.login, action: verb, by: maintainer, ok: !!r.ok, result: r.msg, due: r.due || null,
+  })));
 }
 
 async function assignAction(remove, repo, assignee, numbers, opts) {
@@ -273,7 +283,7 @@ async function assignAction(remove, repo, assignee, numbers, opts) {
   const includeAssigned = !!opts.includeAssigned;
   const key = JSON.stringify({ verb, repo: repo.toLowerCase(), assignee: assignee.toLowerCase(), numbers: [...new Set(numbers.map(Number))].sort((a, b) => a - b), auto, includeAssigned });
 
-  const plan = await planAssignments(repo, assignee, numbers, { auto, remove, includeAssigned });
+  const plan = await planAssignments(repo, assignee, numbers, { auto, remove, includeAssigned, waveCap: opts.waveCap });
   if (!plan.length) return console.log(`No matching issues for ${assignee} in ${repo}.`);
   const counts = {};
   for (const i of plan) counts[i.action] = (counts[i.action] || 0) + 1;
@@ -317,9 +327,11 @@ async function assignAction(remove, repo, assignee, numbers, opts) {
     return console.log(`None of your synced accounts have rights on ${repo} — can't ${verb}.`);
   }
   store.dropPlan(key);
+  const batch = opts.batch || store.newBatchId();
+  logResults(batch, repo, verb, out.maintainer, out.results);
   const ok = out.results.filter((r) => r.ok).length;
   const failed = out.results.filter((r) => !r.ok);
-  console.log(`\n${ok}/${out.results.length} ${verb}ed for ${assignee} (acting as ${out.maintainer}).${failed.length ? ` ${failed.length} not done: ${failed.map((r) => `#${r.number}`).join(", ")}.` : ""}${errors.length ? ` ${errors.length} could not be checked.` : ""}`);
+  console.log(`\n${ok}/${out.results.length} ${verb}ed for ${assignee} (acting as ${out.maintainer}; batch ${batch}).${failed.length ? ` ${failed.length} not done: ${failed.map((r) => `#${r.number}`).join(", ")}.` : ""}${errors.length ? ` ${errors.length} could not be checked.` : ""}`);
   if (failed.length || errors.length) process.exitCode = 1;
 }
 
@@ -327,9 +339,120 @@ program
   .command("assign <repo> <assignee> [numbers...]")
   .description("Bulk-assign issues to one user, acting as whichever synced account has rights on the repo, e.g. assign owner/repo alice 12 15 {20..29}")
   .option("--from-comments", "also pick every open issue where they asked to work on it (Wave application or a request comment)")
-  .option("--include-assigned", "also assign issues that already have someone else assigned")
+  .option("--include-assigned", "also assign issues that already have someone else assigned (never on Wave issues: Drips keeps one)")
+  .option("--wave-cap <n>", "Drips' accepted-assignments cap per contributor per org (default 4; 0 = don't check)")
   .option("--yes", "apply what the last preview showed (assignees get notified)")
   .action((repo, assignee, numbers, opts) => assignAction(false, repo, assignee, numbers, opts));
+
+program
+  .command("assign-many <repo> <names...>")
+  .description("Assign a list of contributors to the issues each applied for, in one preview: names are matched to real commenters, contested issues go to the earliest applicant, Drips' rules are checked")
+  .option("--wave-cap <n>", "Drips' cap per contributor per org (default 4; 0 = don't check)")
+  .option("--yes", "apply what the last preview showed")
+  .action(async (repo, names, opts) => {
+    const bad = [validate(repo, "x"), ...names.map((n) => (/^[A-Za-z0-9-]{1,39}$/.test(n) ? null : `invalid name "${n}"`))].filter(Boolean);
+    if (bad.length) return console.log(bad.join("\n"));
+    const key = JSON.stringify({ verb: "assign-many", repo: repo.toLowerCase(), names: names.map((n) => n.toLowerCase()).sort(), cap: waveCap(opts.waveCap) });
+    const { resolved, rows } = await planMany(repo, names, { waveCap: opts.waveCap });
+    for (const r of resolved) if (!r.login || r.note) console.log(`  ${r.name} → ${r.login || "NOT FOUND"}${r.note ? `  (${r.note})` : ""}`);
+    const counts = {};
+    for (const i of rows) counts[i.action] = (counts[i.action] || 0) + 1;
+    const found = resolved.filter((r) => r.login).length;
+    console.log(`assign-many in ${repo}: ${found}/${names.length} name(s) found, ${rows.length} application(s) — ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ") || "nothing"}`);
+    printPlan(rows, { withLogin: true });
+    const missing = resolved.filter((r) => !r.login).length;
+    const errors = rows.filter((r) => r.action === "error").length;
+    if (!opts.yes) {
+      store.savePlan(key, rows);
+      console.log(counts.assign ? `\nRe-run with --yes to assign exactly these ${counts.assign}.` : "\nNothing to assign.");
+      if (missing || errors) process.exitCode = 1;
+      return;
+    }
+    const previous = store.loadPlan(key);
+    if (!previous) { process.exitCode = 1; return console.log("\nNo saved preview for this list (or it's over 24h old) — run without --yes first."); }
+    const approved = new Set(previous.items.filter((i) => i.action === "assign").map((i) => `${i.login.toLowerCase()}#${i.number}`));
+    const unseen = rows.filter((r) => r.action === "assign" && !approved.has(`${r.login.toLowerCase()}#${r.number}`));
+    if (unseen.length) console.log(`\nNot in your preview, so NOT applied: ${unseen.map((r) => `${r.login}#${r.number}`).join(", ")}`);
+    const batch = store.newBatchId();
+    let ok = 0, total = 0, maintainer = null;
+    const failed = [];
+    for (const login of [...new Set(rows.map((r) => r.login))]) {
+      const mine = rows.filter((r) => r.login === login && (r.action !== "assign" || approved.has(`${login.toLowerCase()}#${r.number}`)));
+      if (!mine.some((r) => r.action === "assign")) continue;
+      console.log(`\n${login}:`);
+      const out = await applyPlan(repo, login, mine, { onResult: (r) => console.log(r.number == null ? `  ${r.msg}` : `  #${r.number}  ${r.msg}`) });
+      if (!out) { process.exitCode = 1; return console.log(`None of your synced accounts have rights on ${repo}.`); }
+      maintainer = out.maintainer;
+      logResults(batch, repo, "assign", out.maintainer, out.results);
+      total += out.results.length;
+      ok += out.results.filter((r) => r.ok).length;
+      failed.push(...out.results.filter((r) => !r.ok).map((r) => `${login}#${r.number}`));
+    }
+    store.dropPlan(key);
+    console.log(`\n${ok}/${total} assigned (acting as ${maintainer ?? "-"}; batch ${batch}).${failed.length ? ` Not done: ${failed.join(", ")}.` : ""} Undo with: autosolve assign-undo ${batch}`);
+    if (failed.length || missing || errors) process.exitCode = 1;
+  });
+
+program
+  .command("assign-log")
+  .description("Show the assignments autosolve made (newest last), with Drips' reply")
+  .option("--repo <repo>", "only this repo")
+  .option("--batch <id>", "only this batch")
+  .option("--login <login>", "only this contributor")
+  .option("-n, --limit <n>", "how many lines", "50")
+  .action((opts) => {
+    const rows = store.readAssignLog().filter((e) => (!opts.repo || same(e.repo, opts.repo)) && (!opts.batch || e.batch === opts.batch) && (!opts.login || same(e.login, opts.login)));
+    if (!rows.length) return console.log("No assignments logged.");
+    for (const e of rows.slice(-Number(opts.limit))) console.log(`${e.at.slice(0, 16).replace("T", " ")}  ${e.batch}  ${e.action.padEnd(8)} ${e.login.padEnd(16)} ${e.repo}#${e.number}  ${e.ok ? "ok" : "NOT DONE"}  ${e.result}  (as ${e.by})`);
+  });
+
+program
+  .command("assign-undo <batch>")
+  .description("Remove the assignments one batch made (preview; --yes to apply)")
+  .option("--yes", "apply")
+  .action(async (batch, opts) => {
+    const done = store.readAssignLog().filter((e) => e.batch === batch && e.action === "assign" && e.ok);
+    if (!done.length) return console.log(`No successful assignments in batch ${batch}.`);
+    const groups = new Map();
+    for (const e of done) { const k = `${e.repo}\t${e.login}`; (groups.get(k) || groups.set(k, []).get(k)).push(e.number); }
+    const undo = store.newBatchId();
+    for (const [k, numbers] of groups) {
+      const [repo, login] = k.split("\t");
+      const plan = await planAssignments(repo, login, numbers, { remove: true });
+      console.log(`${login} in ${repo}:`);
+      printPlan(plan);
+      if (!opts.yes) continue;
+      const out = await applyPlan(repo, login, plan, { remove: true, onResult: (r) => r.number != null && console.log(`  #${r.number}  ${r.msg}`) });
+      if (!out) { process.exitCode = 1; console.log(`  no synced account has rights on ${repo}`); continue; }
+      logResults(undo, repo, "unassign", out.maintainer, out.results);
+      if (out.results.some((r) => !r.ok)) process.exitCode = 1;
+    }
+    console.log(opts.yes ? `\nUndone (logged as batch ${undo}). Drips may need the same change in its dashboard.` : "\nRe-run with --yes to remove these.");
+  });
+
+program
+  .command("wave-due <repo>")
+  .description("Assigned Wave issues in a repo with Drips' due dates, soonest first (Drips unassigns when they expire)")
+  .option("--days <n>", "only those due within n days (overdue always shown)")
+  .action(async (repo, opts) => {
+    const err = validate(repo, "x");
+    if (err) return console.log(err);
+    const open = (await gh.openAssignedIssues(repo)).filter((i) => i.labels.some((l) => wave.WAVE_LABEL_RE.test(l)));
+    const rows = [];
+    for (const i of open) {
+      const full = await gh.viewForAssign(repo, i.number).catch(() => null);
+      for (const login of i.assignees) {
+        const due = full ? wave.dueDateFor(full, login) : null;
+        const days = due ? Math.ceil((Date.parse(due) - Date.now()) / 864e5) : null;
+        rows.push({ number: i.number, title: i.title, login, due, days });
+      }
+    }
+    const lim = opts.days == null ? Infinity : Number(opts.days);
+    const shown = rows.filter((r) => r.days == null || r.days <= lim).sort((a, b) => (a.days ?? 1e9) - (b.days ?? 1e9));
+    if (!shown.length) return console.log(`No assigned Wave issues${opts.days != null ? ` due within ${opts.days} day(s)` : ""} in ${repo}.`);
+    for (const r of shown) console.log(`  #${String(r.number).padEnd(6)} ${r.login.padEnd(16)} ${r.due ? `${r.days < 0 ? "OVERDUE " : ""}due ${r.due} (${r.days < 0 ? `${-r.days}d ago` : `in ${r.days}d`})` : "no Drips due date found"}  — ${r.title.slice(0, 60)}`);
+    console.log(`\n${shown.length} assignment(s); ${shown.filter((r) => r.days != null && r.days < 0).length} overdue.`);
+  });
 
 program
   .command("unassign <repo> <assignee> [numbers...]")

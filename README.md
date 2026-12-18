@@ -34,7 +34,30 @@ Models: `--model claude-sonnet-5-5` runs Claude Code; anything with a slash (`op
 - **What counts as asking:** a Drips Wave application (definitive), or a comment matching request phrasing ("can I take this", "I'd love to work on this", "please assign me", `/assign`, …). The matched words show in the preview so you can check them. Quoted text and code don't count.
 - **Skipped by default:** issues already assigned to someone else (`--include-assigned` to add anyway), issues with 10 assignees (GitHub's limit), closed issues, PRs, and people GitHub would silently refuse (never commented, no repo access).
 - **Precision:** new comments are found through the REST comment list as well as search, because search lags. Unassign uses the REST issue list. A rate-limited read is retried or shown as `ERROR`, never dropped silently. Each write adds or removes one person (it doesn't replace the list) and is checked against GitHub's response. Rate limits are waited out (minutes, not seconds). After applying, the tool waits 10 s (`AUTOSOLVE_VERIFY_DELAY_MS`) and re-reads every issue it changed, because bots can undo assignments. Example: `drips-wave[bot]` removes any second assignee from a Wave issue about 2 s later. Reversals are reported as `REVERTED`, with who did it. Any failure or unreadable issue exits non-zero.
-- **Drips Wave issues take one assignee.** Co-assigning (`--include-assigned`) on a Wave issue is reverted by Drips.
+- **Drips Wave rules are checked before writing.** A Wave issue (labelled `… Wave` or carrying an application) keeps one assignee, so co-assigning is skipped even with `--include-assigned`. A contributor at Drips' cap is skipped too: 4 accepted assignments per organization per wave, counted from their open Wave issues in the org. Override with `--wave-cap <n>` or `AUTOSOLVE_WAVE_CAP`; `0` turns the check off. The count comes from search and can lag a few minutes.
+- **Drips' reply is the result.** After applying, each Wave assignment shows what Drips said: `assigned · Drips accepted, due December 23, 2026`, `REJECTED by Drips — <reason>`, or `REVERTED by Drips`. Assigning on GitHub is what accepts the application in Drips.
+
+### Many contributors at once
+
+```
+autosolve assign-many owner/repo alice Bob carol        # preview
+autosolve assign-many owner/repo alice Bob carol --yes  # apply exactly that preview
+```
+
+One pass over the repo's comments; each issue is read once.
+- **Names** are matched to real commenters, case-insensitively. A unique near match is used and shown ("Dev-kiki → dev-kiki0"). Unknown or ambiguous names are listed and make the run exit non-zero.
+- **Contested issues:** when several listed people applied for the same issue, the earliest applicant gets it and the others are shown as skipped.
+- **Other applicants** who aren't on the list are shown per issue, so the choice is visible.
+
+### Log, undo, deadlines
+
+```
+autosolve assign-log [--repo r] [--batch id] [--login l]   # every change the tool made, with Drips' reply
+autosolve assign-undo <batch> [--yes]                     # remove what one batch assigned
+autosolve wave-due owner/repo [--days 3]                  # assigned Wave issues by Drips due date; overdue first
+```
+
+The log is `~/.autosolve/assign-log.jsonl`. Every `assign`, `assign-many` and undo prints its batch id. Drips unassigns expired Wave issues on its own, so check `wave-due` before a deadline passes.
 
 ## How accounts work
 

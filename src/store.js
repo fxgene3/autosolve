@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, rmSync, renameSync, unlinkSync, linkSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, statSync, rmSync, renameSync, unlinkSync, linkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -253,4 +253,25 @@ export function loadPlan(key) {
 
 export function dropPlan(key) {
   try { unlinkSync(planFile(key)); } catch {}
+}
+
+// ---- Assignment log -----------------------------------------------------------------------------
+// One JSON line per assign/unassign the tool made (or tried): who, where, acting as whom, the
+// result and Drips' reply. Appends are single small writes with O_APPEND, so parallel runs
+// don't interleave lines. `batch` groups one command's changes, for `assign-undo`.
+const ASSIGN_LOG = join(DIR, "assign-log.jsonl");
+
+export function newBatchId() {
+  return randomUUID().replace(/-/g, "").slice(0, 8);
+}
+
+export function appendAssignLog(entries) {
+  if (!entries.length) return;
+  mkdirSync(DIR, { recursive: true });
+  appendFileSync(ASSIGN_LOG, entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+}
+
+export function readAssignLog() {
+  if (!existsSync(ASSIGN_LOG)) return [];
+  return readFileSync(ASSIGN_LOG, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 }

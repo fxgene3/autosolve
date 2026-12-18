@@ -33,15 +33,31 @@ const [a0, a1] = args;
 if (a0 === "auth" && a1 === "status") out({ hosts: { "github.com": LOGINS.map((l, i) => ({ login: l, state: "success", active: i === 0, host: "github.com" })) } });
 if (a0 === "auth" && a1 === "token") { const u = opt("-u"); if (!LOGINS.includes(u)) die(`no oauth token found for ${u}`); out("tok-" + u); }
 if (a0 === "api" && a1 === "user") out(me);
+// ---- Drips-like bot (FAKEGH_DRIPS=1), modelled on real drips-wave[bot] behaviour: on an
+// assignment to a Wave issue it replies within seconds — accepted with a due date; rejected and
+// removed past FAKEGH_DRIPS_CAP (default 4) Wave assignments per org; or a second assignee is
+// removed. Applied on the next read, so the write response still shows the new assignee.
+const isWave = (i) => (i.labels || []).some((l) => /wave/i.test(l)) || (i.comments || []).some((c) => /wave:application-id/.test(c.body || ""));
+const commentAt = (c, idx) => c.at || new Date(c.fresh ? Date.now() - 60_000 : Date.parse("2026-11-01T00:00:00Z") + idx * 1000).toISOString();
 function settleBots(key) {
   locked((st) => {
     const is = st.issues[key];
-    if (is?.botPending) {
-      is.assignees = is.assignees.filter((a) => a !== is.botPending);
-      (is.events ||= []).push({ event: "unassigned", assignee: is.botPending, assigner: "drips-wave[bot]" });
-      delete is.botPending;
-    }
+    const p = is?.botPending;
+    if (!p) return;
+    delete is.botPending;
+    const add = (body) => (is.comments ||= []).push({ author: { login: "drips-wave[bot]" }, body, at: new Date().toISOString() });
+    if (p.kind === "accept") return add(`Congratulations, @${p.login}! 🎉 Your application was accepted by the repo's maintainers, and the issue is **due on December 23, 2026**.`);
+    is.assignees = is.assignees.filter((a) => a !== p.login);
+    (is.events ||= []).push({ event: "unassigned", assignee: p.login, assigner: "drips-wave[bot]" });
+    if (p.kind === "cap") add(`@maint \`${p.login}\` could not be assigned to this issue because they have reached the maximum of **${p.cap}** accepted assignments per organization in the current wave of the **Stellar** Wave Program. The assignee has been removed. Please choose a different contributor.`);
+    if (p.kind === "one") add(`This issue is assigned to @${is.assignees[0]} via the **Stellar** Wave Program. Other assignees have been removed. To reassign, please unassign the current contributor through Drips Wave first.`);
   });
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/comments\?/.test(a1)) {
+  const [o, r, , n] = a1.split("/").slice(1); settleBots(`${o}/${r}#${n.split("/")[0]}`);
+  const num = a1.split("/")[4]; const since = Date.parse(decodeURIComponent(/since=([^&]+)/.exec(a1)?.[1] || "1970-01-01"));
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const is = st.issues[`${o}/${r}#${num}`];
+  out((is?.comments || []).map((c, i) => ({ login: c.author?.login, body: c.body, at: commentAt(c, i) })).filter((c) => Date.parse(c.at) >= since).map((c) => JSON.stringify(c)).join("\n"));
 }
 if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/events/.test(a1)) {
   const [o, r, , n] = a1.split("/").slice(1); settleBots(`${o}/${r}#${n}`);
@@ -56,9 +72,11 @@ if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/assignees$/.test(a1)) {
   const after = locked((st) => {
     const is = st.issues[`${o}/${r}#${n}`]; const before = is ? is.assignees.length : 0;
     const res = applyAssign(st, `${o}/${r}`, n, method === "POST" ? who : [], method === "DELETE" ? who : []);
-    // FAKEGH_SINGLE_ASSIGNEE: a Drips-like bot that removes any second assignee shortly after
-    // (applied on the next read, so the write response still shows the new assignee).
-    if (process.env.FAKEGH_SINGLE_ASSIGNEE && method === "POST" && before >= 1 && res.includes(who[0])) is.botPending = who[0];
+    if (process.env.FAKEGH_DRIPS && method === "POST" && is && isWave(is) && res.includes(who[0])) {
+      const cap = Number(process.env.FAKEGH_DRIPS_CAP || 4); const org = o;
+      const held = Object.entries(st.issues).filter(([k, i]) => k.startsWith(org + "/") && k !== `${o}/${r}#${n}` && i.state !== "CLOSED" && isWave(i) && i.assignees.includes(who[0]) && !(i.botPending?.login === who[0] && i.botPending.kind !== "accept")).length;
+      is.botPending = { login: who[0], kind: before >= 1 ? "one" : held >= cap ? "cap" : "accept", cap };
+    }
     return [...res];
   });
   out(after);
@@ -68,16 +86,18 @@ if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/comments\?/.test(a1)) {
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const lines = [];
   for (const [k, i] of Object.entries(st.issues)) {
     if (!k.startsWith(`${o}/${r}#`)) continue;
-    for (const c of i.comments || []) {
-      const at = c.fresh ? Date.now() - 60_000 : Date.now() - 30 * 864e5;
-      if (at >= since) lines.push(`${k.split("#")[1]}\t${c.author?.login}`);
-    }
+    (i.comments || []).forEach((c, idx) => {
+      const at = commentAt(c, idx);
+      if (Date.parse(at) >= since) lines.push(`${k.split("#")[1]}\t${c.author?.login}\t${at}`);
+    });
   }
   out(lines.join("\n"));
 }
 if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\?/.test(a1)) {
   const [o, r] = a1.split("/").slice(1, 3); const who = decodeURIComponent(/assignee=([^&]+)/.exec(a1)?.[1] || "");
   const st = JSON.parse(fs.readFileSync(S, "utf8"));
+  if (who === "*") out(Object.entries(st.issues).filter(([k, i]) => k.startsWith(`${o}/${r}#`) && !i.isPR && i.state === "OPEN" && i.assignees.length)
+    .map(([k, i]) => JSON.stringify({ number: Number(k.split("#")[1]), title: i.title, assignees: i.assignees, labels: i.labels || [] })).join("\n"));
   out(Object.entries(st.issues).filter(([k, i]) => k.startsWith(`${o}/${r}#`) && !i.isPR && i.state === "OPEN" && i.assignees.includes(who))
     .map(([k, i]) => `${k.split("#")[1]}\t${i.title}`).join("\n"));
 }
@@ -108,15 +128,16 @@ if (a0 === "issue" && a1 === "view") {
   viewRateLimit(args[2]);
   if (opt("--jq") === ".assignees[].login") out(is.assignees.join("\n"));
   // like real gh: PR numbers are accepted too (state OPEN/MERGED/CLOSED)
-  out({ number: Number(args[2]), title: is.title, body: is.body, comments: (is.comments || []).map(({ fresh, ...c }) => c), url: `https://github.com/${opt("--repo")}/${is.isPR ? "pull" : "issues"}/${args[2]}`, state: is.state, assignees: is.assignees.map((login) => ({ login })) });
+  // GraphQL (gh issue view) spells bot logins without "[bot]"
+  out({ number: Number(args[2]), title: is.title, body: is.body, comments: (is.comments || []).map(({ fresh, at, ...c }, idx) => ({ ...c, author: c.author && { login: c.author.login.replace(/\[bot\]$/, "") }, createdAt: commentAt({ fresh, at }, idx) })), labels: (is.labels || []).map((name) => ({ name })), url: `https://github.com/${opt("--repo")}/${is.isPR ? "pull" : "issues"}/${args[2]}`, state: is.state, assignees: is.assignees.map((login) => ({ login })) });
 }
 if (a0 === "search" && a1 === "issues") {
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const who = opt("--assignee"); const login = who === "@me" ? me : who;
-  const commenter = opt("--commenter"); const repoF = opt("--repo"); const state = (opt("--state") || "open").toUpperCase();
-  out(Object.entries(st.issues).filter(([k, i]) => !i.isPR && i.state === state && (!repoF || k.startsWith(repoF + "#"))
+  const commenter = opt("--commenter"); const repoF = opt("--repo"); const owner = opt("--owner"); const state = (opt("--state") || "open").toUpperCase();
+  out(Object.entries(st.issues).filter(([k, i]) => !i.isPR && (i.state || "OPEN") === state && (!repoF || k.startsWith(repoF + "#")) && (!owner || k.startsWith(owner + "/"))
       && (commenter ? (i.comments || []).some((c) => c.author?.login === commenter && !c.fresh) : i.assignees.includes(login))
       && !(i.freshAssign && !commenter)).map(([k, i]) => {
-    const [repo, n] = k.split("#"); return { repository: { nameWithOwner: repo }, number: Number(n), title: i.title, url: "", updatedAt: "", labels: [], assignees: i.assignees.map((l) => ({ login: l })) };
+    const [repo, n] = k.split("#"); return { repository: { nameWithOwner: repo }, number: Number(n), title: i.title, url: "", updatedAt: "", labels: (i.labels || []).map((name) => ({ name })), assignees: i.assignees.map((l) => ({ login: l })) };
   }));
 }
 if (a0 === "repo" && a1 === "view") {

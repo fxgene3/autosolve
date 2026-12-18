@@ -33,7 +33,8 @@ Models: `--model claude-sonnet-5-5` runs Claude Code; anything with a slash (`op
 
 - **What counts as asking:** a Drips Wave application (definitive), or a comment matching request phrasing ("can I take this", "I'd love to work on this", "please assign me", `/assign`, …). The matched words show in the preview so you can check them. Quoted text and code don't count.
 - **Skipped by default:** issues already assigned to someone else (`--include-assigned` to add anyway), issues with 10 assignees (GitHub's limit), closed issues, PRs, and people GitHub would silently refuse (never commented, no repo access).
-- **Precision:** new comments are found through the REST comment list as well as search, because search lags. Unassign uses the REST issue list. A rate-limited read is retried or shown as `ERROR`, never dropped silently. Each write adds or removes one person (it doesn't replace the list) and is checked against GitHub's response. Rate limits are waited out (minutes, not seconds). Any failure or unreadable issue exits non-zero.
+- **Precision:** new comments are found through the REST comment list as well as search, because search lags. Unassign uses the REST issue list. A rate-limited read is retried or shown as `ERROR`, never dropped silently. Each write adds or removes one person (it doesn't replace the list) and is checked against GitHub's response. Rate limits are waited out (minutes, not seconds). After applying, the tool waits 10 s (`AUTOSOLVE_VERIFY_DELAY_MS`) and re-reads every issue it changed, because bots can undo assignments. Example: `drips-wave[bot]` removes any second assignee from a Wave issue about 2 s later. Reversals are reported as `REVERTED`, with who did it. Any failure or unreadable issue exits non-zero.
+- **Drips Wave issues take one assignee.** Co-assigning (`--include-assigned`) on a Wave issue is reverted by Drips.
 
 ## How accounts work
 

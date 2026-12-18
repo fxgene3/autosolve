@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { assignWorld, EXPECTED_ASSIGNED, assignedTo } from "./e2e/assign-world.js";
 
-const ENV = { FAKEGH_VIEW_RATELIMIT: "26", FAKEGH_EDIT_RATE: "8", FAKEGH_EDIT_WINDOW_MS: "2000", AUTOSOLVE_RATE_LIMIT_BASE_MS: "1000" };
+const ENV = { FAKEGH_VIEW_RATELIMIT: "26", FAKEGH_EDIT_RATE: "8", FAKEGH_EDIT_WINDOW_MS: "2000", AUTOSOLVE_RATE_LIMIT_BASE_MS: "1000", AUTOSOLVE_VERIFY_DELAY_MS: "100" };
 
 test("--from-comments assigns exactly the issues asked for, under search lag and rate limits", async (t) => {
   const w = assignWorld();
@@ -58,4 +58,17 @@ test("unassign --all finds every assignment, including ones search hasn't indexe
   const applied = await w.cli(["unassign", "up/app", "alice", "--all", "--yes"], ENV);
   assert.equal(applied.code, 0, applied.out);
   assert.deepEqual(assignedTo(w, "alice"), []);
+});
+
+test("an assignment a bot reverts right after (Drips: one assignee per Wave issue) is reported, not counted as done", async (t) => {
+  const w = assignWorld();
+  t.after(() => w.cleanup());
+  const env = { ...ENV, FAKEGH_EDIT_RATE: "0", FAKEGH_SINGLE_ASSIGNEE: "1", AUTOSOLVE_VERIFY_DELAY_MS: "200" };
+  await w.cli(["assign", "up/app", "alice", "22", "1", "--include-assigned"], env);
+  const applied = await w.cli(["assign", "up/app", "alice", "22", "1", "--include-assigned", "--yes"], env);
+  assert.match(applied.out, /#22\s+REVERTED — removed again by drips-wave\[bot\].*one assignee per issue/);
+  assert.match(applied.out, /1\/2 assigned/);
+  assert.equal(applied.code, 1);
+  assert.deepEqual(w.state().issues["up/app#22"].assignees, ["bob"]);
+  assert.ok(w.state().issues["up/app#1"].assignees.includes("alice"));
 });

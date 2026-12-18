@@ -310,7 +310,7 @@ async function assignAction(remove, repo, assignee, numbers, opts) {
   const out = await applyPlan(repo, assignee, toApply, {
     remove,
     includeAssigned,
-    onResult: (r) => console.log(`  #${r.number}  ${r.msg}`),
+    onResult: (r) => console.log(r.number == null ? `  ${r.msg}` : `  #${r.number}  ${r.msg}`),
   });
   if (!out) {
     process.exitCode = 1;

@@ -70,6 +70,16 @@ export async function openIssuesAssignedTo(repo, login) {
   return out.split("\n").filter(Boolean).map((l) => { const [n, ...t] = l.split("\t"); return { number: Number(n), title: t.join("\t") }; });
 }
 
+// Who last removed `login` from an issue (e.g. "drips-wave[bot]"), from the issue's events.
+// On assignment events GitHub puts the assignee in `actor`; the one who acted is `assigner`.
+export async function lastUnassignedBy(repo, number, login) {
+  const out = await run([
+    "api", `repos/${repo}/issues/${number}/events?per_page=100`, "--paginate",
+    "--jq", `.[] | select(.event == "unassigned" and (.assignee.login | ascii_downcase) == "${login.toLowerCase()}") | (.assigner.login // .actor.login)`,
+  ]).catch(() => "");
+  return out.split("\n").filter(Boolean).at(-1) ?? null;
+}
+
 // true/false if `login` has access to `repo` (needs push rights to ask); null if unknown.
 export async function isCollaborator(repo, login) {
   try {

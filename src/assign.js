@@ -156,7 +156,34 @@ export async function applyPlan(repo, login, plan, { remove = false, includeAssi
       results.push(r);
       onResult(r);
     }
+    await verifyStuck(repo, login, results, { remove, onResult });
     return { maintainer, results };
+  });
+}
+
+// GitHub's write response can be right and still not final: bots react to assignment events.
+// Seen live: drips-wave[bot] removed a second assignee from a Wave issue 2 s after the tool's
+// POST, which had already reported "assigned". So re-read every success after a short wait and
+// report any reversal, with who did it.
+const VERIFY_DELAY_MS = Number(process.env.AUTOSOLVE_VERIFY_DELAY_MS ?? 10_000);
+
+async function verifyStuck(repo, login, results, { remove, onResult }) {
+  const done = results.filter((r) => r.ok && /^(un)?assigned$/.test(r.msg));
+  if (!done.length || VERIFY_DELAY_MS <= 0) return;
+  onResult({ number: null, ok: null, msg: `checking the ${done.length} change(s) stuck (waiting ${Math.round(VERIFY_DELAY_MS / 1000)}s for bots/automations)…` });
+  await new Promise((r) => setTimeout(r, VERIFY_DELAY_MS));
+  await pMap(done, 4, async (r) => {
+    try {
+      const now = await gh.viewForAssign(repo, r.number);
+      const has = now.assignees.some((a) => same(a, login));
+      if (has === !remove) return;
+      const by = remove ? null : await gh.lastUnassignedBy(repo, r.number, login);
+      Object.assign(r, { ok: false, msg: remove ? "re-assigned after removal by an automation" : `REVERTED — removed again${by ? ` by ${by}` : ""} right after assigning${/drips/i.test(by || "") ? " (Drips Wave allows one assignee per issue)" : ""}` });
+      onResult(r);
+    } catch (err) {
+      Object.assign(r, { ok: false, msg: `assigned, but could not re-check: ${err.message.split("\n")[0]}` });
+      onResult(r);
+    }
   });
 }
 

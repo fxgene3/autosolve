@@ -33,12 +33,34 @@ const [a0, a1] = args;
 if (a0 === "auth" && a1 === "status") out({ hosts: { "github.com": LOGINS.map((l, i) => ({ login: l, state: "success", active: i === 0, host: "github.com" })) } });
 if (a0 === "auth" && a1 === "token") { const u = opt("-u"); if (!LOGINS.includes(u)) die(`no oauth token found for ${u}`); out("tok-" + u); }
 if (a0 === "api" && a1 === "user") out(me);
+function settleBots(key) {
+  locked((st) => {
+    const is = st.issues[key];
+    if (is?.botPending) {
+      is.assignees = is.assignees.filter((a) => a !== is.botPending);
+      (is.events ||= []).push({ event: "unassigned", assignee: is.botPending, assigner: "drips-wave[bot]" });
+      delete is.botPending;
+    }
+  });
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/events/.test(a1)) {
+  const [o, r, , n] = a1.split("/").slice(1); settleBots(`${o}/${r}#${n}`);
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const login = /ascii_downcase\) == "([^"]+)"/.exec(opt("--jq") || "")?.[1];
+  out((st.issues[`${o}/${r}#${n}`]?.events || []).filter((e) => e.event === "unassigned" && (!login || e.assignee.toLowerCase() === login)).map((e) => e.assigner).join("\n"));
+}
 // ---- REST routes used by assignment (path is always args[1]) ----
 if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/assignees$/.test(a1)) {
   const [, o, r, , n] = a1.split("/"); const method = opt("-X") || "GET";
   const who = args.filter((x, i) => args[i - 1] === "-f").map((x) => x.replace(/^assignees\[\]=/, ""));
   rateLimitEdits();
-  const after = locked((st) => applyAssign(st, `${o}/${r}`, n, method === "POST" ? who : [], method === "DELETE" ? who : []));
+  const after = locked((st) => {
+    const is = st.issues[`${o}/${r}#${n}`]; const before = is ? is.assignees.length : 0;
+    const res = applyAssign(st, `${o}/${r}`, n, method === "POST" ? who : [], method === "DELETE" ? who : []);
+    // FAKEGH_SINGLE_ASSIGNEE: a Drips-like bot that removes any second assignee shortly after
+    // (applied on the next read, so the write response still shows the new assignee).
+    if (process.env.FAKEGH_SINGLE_ASSIGNEE && method === "POST" && before >= 1 && res.includes(who[0])) is.botPending = who[0];
+    return [...res];
+  });
   out(after);
 }
 if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/comments\?/.test(a1)) {
@@ -80,6 +102,7 @@ if (a0 === "api" && /^repos\//.test(a1)) {
   die("fake gh: unsupported jq " + jq);
 }
 if (a0 === "issue" && a1 === "view") {
+  settleBots(`${opt("--repo")}#${args[2]}`);
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const key = `${opt("--repo")}#${args[2]}`; const is = st.issues[key];
   if (!is) die(`GraphQL: Could not resolve to an issue or pull request with the number of ${args[2]}.`);
   viewRateLimit(args[2]);

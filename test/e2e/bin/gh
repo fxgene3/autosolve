@@ -142,6 +142,7 @@ if (a0 === "search" && a1 === "issues") {
 }
 if (a0 === "repo" && a1 === "view") {
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const repo = st.repos[args[2]]; if (!repo) die("GraphQL: Could not resolve to a Repository");
+  if ((opt("--json") || "").includes("squashMergeAllowed")) out({ squashMergeAllowed: !repo.noSquash, mergeCommitAllowed: true, rebaseMergeAllowed: true });
   if (opt("--jq") === ".defaultBranchRef.name") out("main"); out({ name: args[2].split("/")[1] });
 }
 if (a0 === "repo" && a1 === "fork") {
@@ -161,8 +162,9 @@ if (a0 === "repo" && a1 === "clone") {
 }
 if (a0 === "pr" && a1 === "list") {
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const head = opt("--head");
+  const full = (opt("--json") || "").includes("mergeable");
   out(st.prs.filter((p) => p.repo === opt("--repo") && p.state === "OPEN" && (!head || p.branch === head))
-    .map((p) => ({ number: p.number, title: p.title, url: p.url, headRefName: p.branch, headRepositoryOwner: { login: p.headOwner }, isDraft: false, createdAt: "" })));
+    .map((p) => full ? prJson(p) : ({ number: p.number, title: p.title, url: p.url, headRefName: p.branch, headRepositoryOwner: { login: p.headOwner }, isDraft: false, createdAt: "" })));
 }
 if (a0 === "pr" && a1 === "create") {
   const repo = opt("--repo"), head = opt("--head"); const [headOwner, branch] = head.includes(":") ? head.split(":") : [repo.split("/")[0], head];
@@ -178,10 +180,61 @@ if (a0 === "pr" && a1 === "create") {
   });
   out(`Creating pull request\n${url}`);
 }
+// ---- PR model: mergeability is computed with git (merge-tree of fork head vs upstream main);
+// a push to the head re-runs CI (checks go "pending" until FAKEGH_CI_INSTANT); GitHub refuses
+// drafts, DIRTY, BLOCKED (required review), disallowed merge methods and a stale --match-head-commit.
+function headSha(p) {
+  const fork = Object.keys(JSON.parse(fs.readFileSync(S, "utf8")).repos).find((k) => k === `${p.headOwner}/${p.repo.split("/")[1]}`) || p.repo;
+  try { return execFileSync("git", ["ls-remote", bare(fork), `refs/heads/${p.branch}`], { encoding: "utf8" }).split("\t")[0]; } catch { return ""; }
+}
+function prFacts(p) {
+  if (p.state !== "OPEN") return { mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN", sha: p.mergedSha || p.sha, checks: p.checks };
+  const sha = headSha(p);
+  const mt = path.join(FAKE, "mt.git");
+  if (!fs.existsSync(mt)) execFileSync("git", ["init", "-q", "--bare", mt]);
+  const fork = `${p.headOwner}/${p.repo.split("/")[1]}`;
+  execFileSync("git", ["fetch", "-q", "-f", bare(p.repo), "main:refs/up/main"], { cwd: mt });
+  execFileSync("git", ["fetch", "-q", "-f", bare(fork), `${p.branch}:refs/pr/${p.number}`], { cwd: mt });
+  let clean = true;
+  try { execFileSync("git", ["merge-tree", "--write-tree", "refs/up/main", `refs/pr/${p.number}`], { cwd: mt, stdio: "pipe" }); } catch { clean = false; }
+  const checks = sha !== p.sha && !process.env.FAKEGH_CI_INSTANT ? "pending" : p.checks;
+  const mergeable = clean ? "MERGEABLE" : "CONFLICTING";
+  const mergeStateStatus = p.draft ? "DRAFT" : !clean ? "DIRTY" : p.requiredReview ? "BLOCKED" : checks !== "passing" ? "UNSTABLE" : "CLEAN";
+  return { mergeable, mergeStateStatus, sha, checks };
+}
+function rollup(c) { return [{ __typename: "CheckRun", name: "ci", status: c === "pending" ? "IN_PROGRESS" : "COMPLETED", conclusion: c === "pending" ? "" : c === "passing" ? "SUCCESS" : "FAILURE" }]; }
+function prJson(p) {
+  const f = prFacts(p);
+  return { number: p.number, state: p.state, mergeable: f.mergeable, mergeStateStatus: f.mergeStateStatus, url: p.url, baseRefName: "main", headRefName: p.branch, headRefOid: f.sha,
+    headRepositoryOwner: { login: p.headOwner }, headRepository: { name: p.repo.split("/")[1] }, isCrossRepository: p.headOwner !== p.repo.split("/")[0],
+    author: { login: p.author }, isDraft: !!p.draft, reviewDecision: p.requiredReview ? "REVIEW_REQUIRED" : "", statusCheckRollup: rollup(f.checks),
+    mergedBy: p.mergedBy ? { login: p.mergedBy } : null, title: p.title, maintainerCanModify: p.maintainerCanModify !== false };
+}
 if (a0 === "pr" && a1 === "view") {
   const st = JSON.parse(fs.readFileSync(S, "utf8")); const p = st.prs.find((x) => x.repo === opt("--repo") && x.number === Number(args[2]));
   if (!p) die("GraphQL: Could not resolve to a PullRequest");
-  out({ state: p.state, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", url: p.url, baseRefName: "main", headRefName: p.branch, headRepositoryOwner: { login: p.headOwner }, mergedBy: null, title: p.title });
+  out(prJson(p));
+}
+if (a0 === "pr" && a1 === "merge") {
+  const repo = opt("--repo"), n = Number(args[2]);
+  locked((st) => {
+    const p = st.prs.find((x) => x.repo === repo && x.number === n);
+    if (!p) die("GraphQL: Could not resolve to a PullRequest");
+    if (p.state !== "OPEN") die(`Pull request ${repo}#${n} was already merged or closed`);
+    if (!(st.repos[repo]?.push || []).includes(me)) die("GraphQL: maint does not have the correct permissions to execute `MergePullRequest`");
+    const f = prFacts(p);
+    if (p.draft) die(`Pull request ${repo}#${n} is still a draft`);
+    if (f.mergeable === "CONFLICTING") die("Pull request is not mergeable: the merge commit cannot be cleanly created.");
+    if (p.requiredReview) die("GraphQL: At least 1 approving review is required by reviewers with write access. (mergePullRequest)");
+    const method = args.includes("--squash") ? "squash" : args.includes("--rebase") ? "rebase" : "merge";
+    if (method === "squash" && st.repos[repo].noSquash) die("GraphQL: Squash merges are not allowed on this repository. (mergePullRequest)");
+    const match = opt("--match-head-commit");
+    if (match && match !== f.sha) die("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)");
+    let markers = false;
+    try { execFileSync("git", ["grep", "-q", "<<<<<<<", `refs/pr/${n}`], { cwd: path.join(FAKE, "mt.git"), stdio: "pipe" }); markers = true; } catch {}
+    Object.assign(p, { state: "MERGED", mergedBy: me, mergedSha: f.sha, mergedChecks: f.checks, mergedWithMarkers: markers, method });
+  });
+  out(`✓ Merged pull request ${repo}#${n}`);
 }
 
 // ---- assignment model (GitHub rules): assignable = push access or commented on the issue;

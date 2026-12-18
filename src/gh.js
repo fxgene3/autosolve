@@ -339,6 +339,31 @@ export async function mergePr(repo, number, { squash = true } = {}) {
   return run(args);
 }
 
+// ---- Maintainer bulk merge -------------------------------------------------------------------
+const PR_FIELDS = "number,title,author,state,url,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+
+export async function listOpenPrs(repo) {
+  return JSON.parse((await run(["pr", "list", "--repo", repo, "--state", "open", "--limit", "500", "--json", PR_FIELDS])) || "[]");
+}
+
+export async function viewPr(repo, number) {
+  return JSON.parse(await run(["pr", "view", String(number), "--repo", repo, "--json", PR_FIELDS]));
+}
+
+// Merge methods the repo allows, in our order of preference.
+export async function mergeMethods(repo) {
+  const r = JSON.parse(await run(["repo", "view", repo, "--json", "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed"]));
+  return [r.squashMergeAllowed && "squash", r.mergeCommitAllowed && "merge", r.rebaseMergeAllowed && "rebase"].filter(Boolean);
+}
+
+// A write: never retried. `matchHead` makes GitHub refuse if the PR's head moved since it was
+// reviewed, so what gets merged is exactly what was listed.
+export async function mergePrAt(repo, number, { method = "squash", matchHead } = {}) {
+  const args = ["pr", "merge", String(number), "--repo", repo, `--${method}`];
+  if (matchHead) args.push("--match-head-commit", matchHead);
+  return run(args);
+}
+
 export async function prStatus(repo, number) {
   const out = await run(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt,url,title"]);
   return JSON.parse(out);

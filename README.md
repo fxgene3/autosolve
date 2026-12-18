@@ -49,6 +49,23 @@ One pass over the repo's comments; each issue is read once.
 - **Contested issues:** when several listed people applied for the same issue, the earliest applicant gets it and the others are shown as skipped.
 - **Other applicants** who aren't on the list are shown per issue, so the choice is visible.
 
+### Merging many PRs
+
+```
+autosolve merge-many owner/repo                       # list every open PR; in a terminal, pick and confirm
+autosolve merge-many owner/repo 12 15 20-24 --yes     # scripts: merge from the last list
+autosolve merge-many owner/repo ready --yes           # every green PR ("all" = everything mergeable)
+  --include-failing-ci                                # also merge picked PRs whose CI is failing or running
+  --method squash|merge|rebase                        # default: the first one the repo allows
+```
+
+Every open PR is listed with what stands in its way: `ready`, `CI failing`, `CI running`, `conflict`, `behind`, `unknown`, `draft`, `blocked` (needs review) or `can't fix`. PRs marked `·` can't be merged by this tool. PRs opened by one of your synced accounts are marked `(your account)`. Picked PRs are merged one at a time, as whichever synced account has push access, and each PR is re-read right before acting:
+- **Pinned to the listed commit.** If the author pushed after you looked, the PR is not merged; list again to review it.
+- **Conflicts and out-of-date branches** are fixed on a fresh clone, by merging the base into the PR branch, with an agent resolving conflicts. The tool pushes as the PR's author if that's a synced account, or as the maintainer when the branch is in the repo or the author allowed maintainer edits. Otherwise the PR is listed as `can't fix`. A resolution that still has conflict markers is never pushed. After a resolution CI reruns, so without `--include-failing-ci` the PR is pushed but not merged; run again once it's green.
+- **GitHub's own rules stand.** Drafts and PRs blocked by required reviews aren't merged, and there's no admin override.
+
+Every merge goes into the same log as assignments (`autosolve assign-log`). Anything not merged makes the command exit non-zero.
+
 ### Log, undo, deadlines
 
 ```

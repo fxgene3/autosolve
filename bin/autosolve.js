@@ -7,6 +7,8 @@ import { solveIssue } from "../src/solve.js";
 import { startChat } from "../src/chat.js";
 import { validate, planAssignments, applyPlan, planMany, waveCap } from "../src/assign.js";
 import * as wave from "../src/wave.js";
+import { listForMerge, parseSelection, mergePicked } from "../src/merge.js";
+import { createInterface } from "node:readline/promises";
 import { connectedRepos, checkAllMergeStatus, resolveAllConflicts } from "../src/conflicts.js";
 import { installSignalHandlers, isStopping } from "../src/lifecycle.js";
 
@@ -391,6 +393,83 @@ program
     store.dropPlan(key);
     console.log(`\n${ok}/${total} assigned (acting as ${maintainer ?? "-"}; batch ${batch}).${failed.length ? ` Not done: ${failed.join(", ")}.` : ""} Undo with: autosolve assign-undo ${batch}`);
     if (failed.length || missing || errors) process.exitCode = 1;
+  });
+
+const MERGE_LABEL = { ready: "ready", "ci-failing": "CI failing", "ci-pending": "CI running", conflict: "conflict", behind: "behind", unknown: "unknown", draft: "draft", blocked: "blocked", "no-push": "can't fix" };
+
+function printMergeList(rows) {
+  for (const r of rows) {
+    const mark = r.selectable ? " " : "·";
+    console.log(`${mark} #${String(r.number).padEnd(6)} ${MERGE_LABEL[r.status].padEnd(11)} ${r.author.padEnd(18)}${r.yours ? "(your account) " : ""}${r.reason}  — ${r.title.slice(0, 55)}`);
+  }
+}
+
+program
+  .command("merge-many <repo> [selection...]")
+  .description("List every open PR with what blocks it, pick which to merge (numbers, ranges, \"ready\", \"all\"); conflicts are resolved on a fresh clone, each merge is pinned to the listed head commit")
+  .option("--include-failing-ci", "also merge picked PRs whose CI is failing or still running")
+  .option("--method <m>", "squash | merge | rebase (default: first the repo allows, in that order)")
+  .option("--yes", "merge the selection from the last list without asking")
+  .action(async (repo, selection, opts) => {
+    const err = validate(repo, "x");
+    if (err) return console.log(err);
+    if (opts.method && !["squash", "merge", "rebase"].includes(opts.method)) return console.log(`--method must be squash, merge or rebase`);
+    const key = JSON.stringify({ verb: "merge-many", repo: repo.toLowerCase() });
+    const { maintainer, rows } = await listForMerge(repo);
+    if (!maintainer) { process.exitCode = 1; return console.log(`None of your synced accounts can merge in ${repo}.`); }
+    const counts = {};
+    for (const r of rows) counts[MERGE_LABEL[r.status]] = (counts[MERGE_LABEL[r.status]] || 0) + 1;
+    console.log(`${repo}: ${rows.length} open PR(s) — ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ") || "none"} (merging as ${maintainer}; · = can't be merged by this tool)`);
+    printMergeList(rows);
+    if (!rows.some((r) => r.selectable)) return console.log("\nNothing mergeable.");
+
+    let picks;
+    let includeFailingCi = !!opts.includeFailingCi;
+    if (opts.yes) {
+      const saved = store.loadPlan(key);
+      if (!saved) { process.exitCode = 1; return console.log("\nNo saved list for this repo (or it's over 24h old) — run without --yes first."); }
+      const listed = saved.items;
+      const { numbers, bad } = parseSelection(selection.join(" "), listed);
+      if (bad.length || !numbers.length) { process.exitCode = 1; return console.log(`\nGive what to merge: PR numbers, ranges (3-9), "ready" or "all".${bad.length ? ` Not understood: ${bad.join(" ")}` : ""}`); }
+      const missing = numbers.filter((n) => !listed.some((r) => r.number === n));
+      const unselectable = numbers.filter((n) => listed.some((r) => r.number === n && !r.selectable));
+      if (missing.length) console.log(`\nNot in your last list, so NOT merged: ${missing.map((n) => `#${n}`).join(", ")}`);
+      if (unselectable.length) console.log(`Can't be merged by this tool (see the list): ${unselectable.map((n) => `#${n}`).join(", ")}`);
+      picks = listed.filter((r) => numbers.includes(r.number) && r.selectable).map((r) => ({ number: r.number, sha: r.sha }));
+      if (missing.length || unselectable.length) process.exitCode = 1;
+    } else if (process.stdin.isTTY && process.stdout.isTTY) {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        const answer = selection.length ? selection.join(" ") : await rl.question(`\nMerge which? (e.g. 12 15 20-24, "ready", "all"; empty to cancel): `);
+        const { numbers, bad } = parseSelection(answer, rows);
+        if (bad.length) return console.log(`Not understood: ${bad.join(" ")}`);
+        picks = rows.filter((r) => numbers.includes(r.number) && r.selectable).map((r) => ({ number: r.number, sha: r.sha }));
+        const skipped = numbers.filter((n) => !picks.some((p) => p.number === n));
+        if (skipped.length) console.log(`Skipping (not mergeable or not open): ${skipped.map((n) => `#${n}`).join(", ")}`);
+        if (!picks.length) return console.log("Nothing picked.");
+        const red = picks.filter((p) => ["ci-failing", "ci-pending"].includes(rows.find((r) => r.number === p.number).status));
+        if (red.length && !includeFailingCi) includeFailingCi = /^y/i.test(await rl.question(`${red.length} picked PR(s) have failing or running CI (${red.map((p) => `#${p.number}`).join(", ")}). Merge them anyway? [y/N] `));
+        const conf = await rl.question(`Merge ${picks.length} PR(s) into ${repo} as ${maintainer}? [y/N] `);
+        if (!/^y/i.test(conf)) return console.log("Cancelled.");
+      } finally {
+        rl.close();
+      }
+    } else {
+      store.savePlan(key, rows);
+      return console.log(`\nPick and merge: autosolve merge-many ${repo} <numbers | ranges | ready | all> --yes${includeFailingCi ? " --include-failing-ci" : " [--include-failing-ci]"}\n(only PRs in this list, at the commits shown, will be merged)`);
+    }
+
+    console.log("");
+    const out = await mergePicked(repo, picks, { includeFailingCi, method: opts.method, onResult: (r) => console.log(`  #${r.number}  ${r.msg}`) });
+    if (!out) { process.exitCode = 1; return console.log(`None of your synced accounts can merge in ${repo}.`); }
+    if (out.error) { process.exitCode = 1; return console.log(out.error); }
+    const batch = store.newBatchId();
+    store.appendAssignLog(out.results.map((r) => ({ at: new Date().toISOString(), batch, repo, number: r.number, login: rows.find((x) => x.number === r.number)?.author || "?", action: "merge", by: out.maintainer, ok: !!r.ok, result: r.msg, sha: r.sha || null })));
+    store.dropPlan(key);
+    const ok = out.results.filter((r) => r.ok);
+    const notDone = out.results.filter((r) => !r.ok);
+    console.log(`\n${ok.length}/${out.results.length} merged (as ${out.maintainer}, ${out.method}; batch ${batch}).${notDone.length ? ` Not merged: ${notDone.map((r) => `#${r.number}`).join(", ")}.` : ""}`);
+    if (notDone.length) process.exitCode = 1;
   });
 
 program

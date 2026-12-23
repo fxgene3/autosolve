@@ -124,3 +124,7 @@ Run statuses: `running`, `done`, `failed`, `blocked` (agent can't run: usage lim
 ## Tests
 
 `npm test` (~35 s, runs every package's tests together): unit tests, plus end-to-end tests (`test/e2e.test.js`) that run the real CLI against a fake GitHub: a fake `gh` and `claude` on `PATH`, and local bare repos via git `insteadOf`, so nothing touches github.com. An assignment scenario (`test/e2e/assign-world.js`) covers 32 issues with known correct outcomes, including search lag, look-alike comments, taken/full/closed issues, PRs and rate limits. Solve scenarios: fork and direct-push solves, PR reuse, every gh call failing once, out of credits, a hung agent, Ctrl-C mid-batch, two concurrent `solve-all`s, and a huge issue thread.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

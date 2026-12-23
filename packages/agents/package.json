@@ -11,5 +11,6 @@
   },
   "dependencies": {
     "@autosolve/core": "0.1.0"
-  }
+  },
+  "license": "MIT"
 }

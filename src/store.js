@@ -275,3 +275,16 @@ export function readAssignLog() {
   if (!existsSync(ASSIGN_LOG)) return [];
   return readFileSync(ASSIGN_LOG, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 }
+
+// ---- Menu memory --------------------------------------------------------------------------------
+// The menu remembers the last repo and inputs you typed so the next prompt can offer them.
+const PREFS = join(DIR, "menu.json");
+
+export function loadPrefs() {
+  try { return JSON.parse(readFileSync(PREFS, "utf8")); } catch { return {}; }
+}
+
+export function savePrefs(prefs) {
+  mkdirSync(DIR, { recursive: true });
+  writeAtomic(PREFS, JSON.stringify(prefs, null, 2));
+}

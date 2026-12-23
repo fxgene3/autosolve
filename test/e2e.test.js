@@ -33,6 +33,20 @@ test("every gh call failing once with a network error: retries recover all solve
   assert.equal(w.runs().length, 12);
 });
 
+test("run agents: solves every account's issues with the default 3 accounts x 4 in parallel", async (t) => {
+  const w = makeWorld({ logins: ["acctA", "acctB", "acctC", "maint"], repos: { "up/r1": { push: ["maint"] } }, issues: issuesFor(9, "up/r1", ["acctA", "acctB", "acctC"]) });
+  t.after(() => w.cleanup());
+  const dry = await w.cli(["run", "agents", "--dry-run"]);
+  assert.match(dry.out, /9 issue\(s\) across 3 account\(s\)/);
+  assert.equal(w.state().prs.length, 0, "dry run changes nothing");
+  const { code, out } = await w.cli(["run", "agents"]);
+  assert.equal(code, 0, out);
+  assert.match(out, /9 done, 0 failed/);
+  assert.match(out, /concurrency 4/);
+  assert.ok(w.state().prs.every((p) => p.author === p.headOwner));
+  assert.equal(dupPrs(w), 0);
+});
+
 test("a fetch failure that never recovers still leaves a run record", async (t) => {
   const w = makeWorld({ logins: ["acctA"], repos: { "up/r1": {} }, issues: {} });
   t.after(() => w.cleanup());

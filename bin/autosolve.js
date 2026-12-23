@@ -5,6 +5,7 @@ import * as gh from "../src/gh.js";
 import * as store from "../src/store.js";
 import { solveIssue } from "../src/solve.js";
 import { startChat } from "../src/chat.js";
+import { startMenu } from "../src/menu.js";
 import { validate, planAssignments, applyPlan, planMany, waveCap } from "../src/assign.js";
 import * as wave from "../src/wave.js";
 import { listForMerge, parseSelection, mergePicked } from "../src/merge.js";
@@ -60,12 +61,14 @@ program
   .command("solve <ref>")
   .description('Solve an issue, e.g. "owner/repo#123" — opens a PR when done')
   .option("--model <model>", "model for the solve: a Claude model (claude-sonnet-5-5) or provider/model to run via opencode (opencode/deepseek-v4.1-flash-free); default $AUTOSOLVE_MODEL")
-  .action(async (ref, opts) => {
-    sweepDeadClones();
-    console.log(`Solving ${ref}...`);
-    const result = await solveIssue(ref, { model: opts.model ?? process.env.AUTOSOLVE_MODEL });
-    console.log(`${result.reused ? "PR already open" : "Done"}. Run ${result.id}: ${result.prUrl}`);
-  });
+  .action(solveOne);
+
+async function solveOne(ref, opts) {
+  sweepDeadClones();
+  console.log(`Solving ${ref}...`);
+  const result = await solveIssue(ref, { model: opts.model ?? process.env.AUTOSOLVE_MODEL });
+  console.log(`${result.reused ? "PR already open" : "Done"}. Run ${result.id}: ${result.prUrl}`);
+}
 
 async function pMap(items, limit, worker) {
   const results = new Array(items.length);
@@ -86,89 +89,101 @@ const positiveInt = (v, name) => {
   return n;
 };
 
-program
-  .command("solve-all")
-  .description("Sync open issues assigned to you across every synced GitHub account and solve each one")
-  .option("--model <model>", "model for each solve: a Claude model, or provider/model to run via opencode; default $AUTOSOLVE_MODEL")
-  .option("--concurrency <n>", "parallel solves per account", "4")
-  .option("--accounts <n>", "accounts solved in parallel (each uses its own token, so this is safe)", "1")
-  .option("--dry-run", "list what would be solved without actually running anything")
-  .action(async (opts) => {
-    const concurrency = positiveInt(opts.concurrency, "concurrency");
-    const accountLanes = positiveInt(opts.accounts, "accounts");
-    const model = opts.model ?? process.env.AUTOSOLVE_MODEL;
+async function solveAll(opts) {
+  const concurrency = positiveInt(opts.concurrency, "concurrency");
+  const accountLanes = positiveInt(opts.accounts, "accounts");
+  const model = opts.model ?? process.env.AUTOSOLVE_MODEL;
 
-    const rows = await gh.listAssignedIssuesAllAccounts();
-    for (const e of rows.filter((r) => r.error)) console.log(`[${e.account}] skipping — ${e.error}`);
+  const rows = await gh.listAssignedIssuesAllAccounts();
+  for (const e of rows.filter((r) => r.error)) console.log(`[${e.account}] skipping — ${e.error}`);
 
-    // Skip issues already solved, or being solved right now by another autosolve process.
-    const runs = store.listRuns();
-    const skip = new Set(runs.filter((r) => r.status === "done" || r.status === "running").map((r) => r.issue));
-    const byAccount = new Map();
-    let total = 0;
-    for (const r of rows) {
-      if (r.error) continue;
-      const ref = `${r.repository.nameWithOwner}#${r.number}`;
-      if (skip.has(ref)) continue;
-      skip.add(ref); // assigned to two of your accounts: solve it once
-      if (!byAccount.has(r.account)) byAccount.set(r.account, []);
-      byAccount.get(r.account).push(ref);
-      total++;
-    }
+  // Skip issues already solved, or being solved right now by another autosolve process.
+  const runs = store.listRuns();
+  const skip = new Set(runs.filter((r) => r.status === "done" || r.status === "running").map((r) => r.issue));
+  const byAccount = new Map();
+  let total = 0;
+  for (const r of rows) {
+    if (r.error) continue;
+    const ref = `${r.repository.nameWithOwner}#${r.number}`;
+    if (skip.has(ref)) continue;
+    skip.add(ref); // assigned to two of your accounts: solve it once
+    if (!byAccount.has(r.account)) byAccount.set(r.account, []);
+    byAccount.get(r.account).push(ref);
+    total++;
+  }
 
-    if (!total) {
-      console.log("Nothing to solve — every synced, assigned issue is already done or in progress.");
-      return;
-    }
-    console.log(`${total} issue(s) across ${byAccount.size} account(s):`);
-    for (const [account, refs] of byAccount) console.log(`  [${account}] ${refs.length}: ${refs.join(", ")}`);
-    if (opts.dryRun) return;
-    sweepDeadClones();
+  if (!total) {
+    console.log("Nothing to solve — every synced, assigned issue is already done or in progress.");
+    return;
+  }
+  console.log(`${total} issue(s) across ${byAccount.size} account(s):`);
+  for (const [account, refs] of byAccount) console.log(`  [${account}] ${refs.length}: ${refs.join(", ")}`);
+  if (opts.dryRun) return;
+  sweepDeadClones();
 
-    // Stop everything when the agent itself can't run (usage limit, no credits, dead login):
-    // every later solve would fail identically. Fallback for wording we don't recognise:
-    // 3 bare agent crashes in a row. Other failures (push, PR) are per-issue and don't stop it.
-    let stopReason = null;
-    let crashStreak = 0;
-    let attempted = 0;
-    const counts = { done: 0, failed: 0, blocked: 0, interrupted: 0, skipped: 0 };
-    const halted = () => stopReason || isStopping();
-    await pMap([...byAccount], accountLanes, async ([account, refs]) => {
+  // Stop everything when the agent itself can't run (usage limit, no credits, dead login):
+  // every later solve would fail identically. Fallback for wording we don't recognise:
+  // 3 bare agent crashes in a row. Other failures (push, PR) are per-issue and don't stop it.
+  let stopReason = null;
+  let crashStreak = 0;
+  let attempted = 0;
+  const counts = { done: 0, failed: 0, blocked: 0, interrupted: 0, skipped: 0 };
+  const halted = () => stopReason || isStopping();
+  await pMap([...byAccount], accountLanes, async ([account, refs]) => {
+    if (halted()) return;
+    console.log(`\n=== account ${account}: ${refs.length} issue(s), concurrency ${concurrency} ===`);
+    await pMap(refs, concurrency, async (ref) => {
       if (halted()) return;
-      console.log(`\n=== account ${account}: ${refs.length} issue(s), concurrency ${concurrency} ===`);
-      await pMap(refs, concurrency, async (ref) => {
-        if (halted()) return;
-        attempted++;
-        console.log(`--- solving ${ref} (${account}) ---`);
-        try {
-          const result = await solveIssue(ref, { model, account });
-          crashStreak = 0;
-          counts.done++;
-          console.log(`${result.reused ? "already open" : "done"} ${ref}: ${result.prUrl}`);
-        } catch (err) {
-          const kind = err.blocked ? "blocked" : err.interrupted ? "interrupted" : err.skipped ? "skipped" : "failed";
-          counts[kind]++;
-          console.log(`${kind} ${ref}: ${err.message}`);
-          if (err.interrupted || err.skipped) return;
-          if (err.blocked) stopReason ??= err.message;
-          else if (/^(claude|opencode) exited with code/.test(err.message)) {
-            if (++crashStreak >= 3) stopReason ??= "the agent crashed 3 times in a row — check `autosolve log <id>` on the latest runs";
-          } else crashStreak = 0;
-        }
-      });
+      attempted++;
+      console.log(`--- solving ${ref} (${account}) ---`);
+      try {
+        const result = await solveIssue(ref, { model, account });
+        crashStreak = 0;
+        counts.done++;
+        console.log(`${result.reused ? "already open" : "done"} ${ref}: ${result.prUrl}`);
+      } catch (err) {
+        const kind = err.blocked ? "blocked" : err.interrupted ? "interrupted" : err.skipped ? "skipped" : "failed";
+        counts[kind]++;
+        console.log(`${kind} ${ref}: ${err.message}`);
+        if (err.interrupted || err.skipped) return;
+        if (err.blocked) stopReason ??= err.message;
+        else if (/^(claude|opencode) exited with code/.test(err.message)) {
+          if (++crashStreak >= 3) stopReason ??= "the agent crashed 3 times in a row — check `autosolve log <id>` on the latest runs";
+        } else crashStreak = 0;
+      }
     });
-    const summary = Object.entries(counts).filter(([k, v]) => v || ["done", "failed"].includes(k)).map(([k, v]) => `${v} ${k}`).join(", ");
-    if (isStopping()) {
-      console.log(`\nsolve-all interrupted: ${summary}; ${total - attempted} issue(s) not started — re-run solve-all to continue.`);
-      return;
-    }
-    if (stopReason) {
-      console.log(`\nsolve-all STOPPED: ${stopReason}\n${summary}; ${total - attempted} issue(s) not started — re-run solve-all to continue.`);
-      process.exitCode = 1;
-      return;
-    }
-    console.log(`\nsolve-all finished: ${summary}.`);
   });
+  const summary = Object.entries(counts).filter(([k, v]) => v || ["done", "failed"].includes(k)).map(([k, v]) => `${v} ${k}`).join(", ");
+  if (isStopping()) {
+    console.log(`\nsolve-all interrupted: ${summary}; ${total - attempted} issue(s) not started — re-run solve-all to continue.`);
+    return;
+  }
+  if (stopReason) {
+    console.log(`\nsolve-all STOPPED: ${stopReason}\n${summary}; ${total - attempted} issue(s) not started — re-run solve-all to continue.`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`\nsolve-all finished: ${summary}.`);
+}
+
+// `run agents` is the everyday entry point: same as solve-all, with the parallelism people
+// actually use as the default (3 accounts x 4 solves = up to 12 agents at once).
+const RUN_DEFAULTS = { accounts: "3", concurrency: "4" };
+const solveAllOptions = (cmd, defaults) => cmd
+  .option("--model <model>", "model for each solve: a Claude model, or provider/model to run via opencode; default $AUTOSOLVE_MODEL")
+  .option("--concurrency <n>", "parallel solves per account", defaults.concurrency)
+  .option("--accounts <n>", "accounts solved in parallel (each uses its own token, so this is safe)", defaults.accounts)
+  .option("--dry-run", "list what would be solved without actually running anything")
+  .action(solveAll);
+
+const run = program.command("run").description("Start agents: `run agents` solves every assigned issue on every account; `run issue <ref>` solves one");
+solveAllOptions(run.command("agents").description(`Solve every open issue assigned to any synced account (default ${RUN_DEFAULTS.accounts} accounts x ${RUN_DEFAULTS.concurrency} solves in parallel)`), RUN_DEFAULTS);
+run
+  .command("issue <ref>")
+  .description('Solve one issue, e.g. "owner/repo#123"')
+  .option("--model <model>", "a Claude model or provider/model via opencode; default $AUTOSOLVE_MODEL")
+  .action(solveOne);
+solveAllOptions(program.command("solve-all").description("Sync open issues assigned to you across every synced GitHub account and solve each one (same as `run agents`, 1 account at a time by default)"), { accounts: "1", concurrency: "4" });
 
 program
   .command("runs")
@@ -609,6 +624,16 @@ program
   .action(async () => {
     await startChat();
   });
+
+program
+  .command("menu")
+  .description("Pick what to do from a numbered menu (also what plain `autosolve` opens)")
+  .action(() => startMenu());
+
+program.addHelpText("before", "Start here:  autosolve            open the menu\n             autosolve run agents solve every assigned issue on every account\n");
+
+// Plain `autosolve` in a terminal opens the menu; piped or scripted, it prints help as before.
+if (process.argv.length <= 2 && process.stdin.isTTY && process.stdout.isTTY) process.argv.push("menu");
 
 program.parseAsync(process.argv).catch((err) => {
   console.error(`error: ${err.message}`);

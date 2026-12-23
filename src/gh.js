@@ -1,33 +1,27 @@
-import { execFile } from "node:child_process";
-import { withRetry } from "./retry.js";
+import { withRetry, isTransient, isRetryable } from "./retry.js";
+import { sh, as, currentAccount, checkAccount } from "./exec.js";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
-function run(args, options = {}) {
-  return new Promise((resolve, reject) => {
-    execFile("gh", args, { maxBuffer: 1024 * 1024 * 32, ...options }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(stderr?.trim() || err.message));
-        return;
-      }
-      resolve(stdout.trim());
-    });
-  });
-}
+// Read-only gh commands get automatic retry on network flakes. Under a 5% flake rate, 16 of 60
+// stress-test solves failed because only clone/fork/push/PR-create retried. Writes (issue edit,
+// fork, PR create/merge, clone) keep their own explicit retry + idempotency handling instead,
+// so nothing is retried twice or blindly.
+const READ_ONLY = new Set(["api", "issue view", "repo view", "search issues", "pr list", "pr view", "auth status", "auth token"]);
+const isReadOnly = (args) => READ_ONLY.has(args[0]) || READ_ONLY.has(`${args[0]} ${args[1]}`);
 
-function git(args, cwd) {
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, maxBuffer: 1024 * 1024 * 32 }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(stderr?.trim() || err.message));
-        return;
-      }
-      resolve(stdout.trim());
-    });
-  });
-}
+const run = (args, { cwd } = {}) => {
+  const once = () => sh("gh", args, cwd);
+  if (!isReadOnly(args) || args.includes("--method") || args.includes("-X")) return once();
+  return withRetry(once, { attempts: 4, label: `gh ${args.slice(0, 2).join(" ")}`, retryIf: isRetryable });
+};
+const git = (args, cwd) => sh("git", args, cwd);
+
+export { as };
 
 export async function whoami() {
-  const out = await run(["api", "user", "--jq", ".login"]);
-  return out;
+  return currentAccount() ?? run(["api", "user", "--jq", ".login"]);
 }
 
 export async function assignees(repo, number) {
@@ -35,12 +29,107 @@ export async function assignees(repo, number) {
   return out.split("\n").filter(Boolean);
 }
 
-export async function editAssignee(repo, number, login, { remove = false } = {}) {
-  const flag = remove ? "--remove-assignee" : "--add-assignee";
-  await withRetry(() => run(["issue", "edit", String(number), "--repo", repo, flag, login]), {
-    label: `${remove ? "unassign" : "assign"} ${repo}#${number}`,
-    attempts: 3,
-  });
+// Add or remove ONE assignee via REST (POST/DELETE /issues/{n}/assignees). Unlike
+// `gh issue edit`, which sends a full replacement list (current + new) and so can overwrite a
+// change made in between, this only touches `login`. Returns the issue's assignees afterwards,
+// straight from GitHub's response: no separate read-back needed.
+export async function changeAssignee(repo, number, login, { remove = false, onWait } = {}) {
+  const out = await withRetry(
+    () => run(["api", `repos/${repo}/issues/${number}/assignees`, "-X", remove ? "DELETE" : "POST", "-f", `assignees[]=${login}`, "--jq", "[.assignees[].login]"]),
+    { attempts: 5, label: `${remove ? "unassign" : "assign"} ${repo}#${number}`, retryIf: isRetryable, onWait }
+  );
+  return JSON.parse(out || "[]");
+}
+
+// One issue with everything needed to decide on it. `url` tells PRs apart: gh issue view
+// happily accepts PR numbers.
+export async function viewForAssign(repo, number) {
+  const out = await run(["issue", "view", String(number), "--repo", repo, "--json", "number,title,state,assignees,comments,url,labels"]);
+  const i = JSON.parse(out);
+  return { ...i, assignees: (i.assignees || []).map((a) => a.login), labels: (i.labels || []).map((l) => l.name), isPR: /\/pull\/\d+$/.test(i.url || "") };
+}
+
+// Issue numbers `login` commented on since `sinceIso`, from the repo-wide comment list (REST,
+// no search index, so no lag). Covers the window where search hasn't indexed new comments yet.
+export async function issuesCommentedSince(repo, login, sinceIso) {
+  const out = await run([
+    "api", `repos/${repo}/issues/comments?since=${encodeURIComponent(sinceIso)}&per_page=100`, "--paginate",
+    "--jq", ".[] | [(.issue_url | split(\"/\") | last | tonumber), .user.login] | @tsv",
+  ]);
+  const nums = new Set();
+  for (const line of out.split("\n").filter(Boolean)) {
+    const [n, who] = line.split("\t");
+    if (who?.toLowerCase() === login.toLowerCase()) nums.add(Number(n));
+  }
+  return [...nums];
+}
+
+// Every (issue, commenter, time) in a repo, from the REST comment list: one paginated pass,
+// no search index. Used to plan a whole list of contributors at once.
+export async function repoComments(repo, sinceIso = "1970-01-01T00:00:00Z") {
+  const out = await run([
+    "api", `repos/${repo}/issues/comments?since=${encodeURIComponent(sinceIso)}&per_page=100`, "--paginate",
+    "--jq", ".[] | [(.issue_url | split(\"/\") | last | tonumber), .user.login, .created_at] | @tsv",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => { const [n, login, at] = l.split("\t"); return { number: Number(n), login, at }; });
+}
+
+// Comments on one issue since a time (REST): how Drips' replies are read after a write.
+export async function issueCommentsSince(repo, number, sinceIso) {
+  const out = await run([
+    "api", `repos/${repo}/issues/${number}/comments?since=${encodeURIComponent(sinceIso)}&per_page=100`,
+    "--jq", ".[] | {login: .user.login, body: .body, at: .created_at}",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}
+
+// Open issues in an organization assigned to `login` that carry a label matching `labelRe`
+// (Wave issues). Search, so it can lag by minutes; callers union it with the local log.
+export async function orgIssuesAssigned(org, login) {
+  const out = await run([
+    "search", "issues", "--owner", org, "--assignee", login, "--state", "open",
+    "--limit", "200", "--json", "number,repository,labels",
+  ]);
+  return JSON.parse(out || "[]").map((i) => ({ repo: i.repository.nameWithOwner, number: i.number, labels: (i.labels || []).map((l) => l.name) }));
+}
+
+// Open issues (not PRs) currently assigned to `login`, via REST list: consistent, unlike search.
+export async function openIssuesAssignedTo(repo, login) {
+  const out = await run([
+    "api", `repos/${repo}/issues?state=open&assignee=${encodeURIComponent(login)}&per_page=100`, "--paginate",
+    "--jq", ".[] | select(.pull_request == null) | [.number, .title] | @tsv",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => { const [n, ...t] = l.split("\t"); return { number: Number(n), title: t.join("\t") }; });
+}
+
+// Every open issue (not PR) in a repo that has any assignee, with labels. For `wave-due`.
+export async function openAssignedIssues(repo) {
+  const out = await run([
+    "api", `repos/${repo}/issues?state=open&assignee=*&per_page=100`, "--paginate",
+    "--jq", ".[] | select(.pull_request == null) | {number, title, assignees: [.assignees[].login], labels: [.labels[].name]}",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}
+
+// Who last removed `login` from an issue (e.g. "drips-wave[bot]"), from the issue's events.
+// On assignment events GitHub puts the assignee in `actor`; the one who acted is `assigner`.
+export async function lastUnassignedBy(repo, number, login) {
+  const out = await run([
+    "api", `repos/${repo}/issues/${number}/events?per_page=100`, "--paginate",
+    "--jq", `.[] | select(.event == "unassigned" and (.assignee.login | ascii_downcase) == "${login.toLowerCase()}") | (.assigner.login // .actor.login)`,
+  ]).catch(() => "");
+  return out.split("\n").filter(Boolean).at(-1) ?? null;
+}
+
+// true/false if `login` has access to `repo` (needs push rights to ask); null if unknown.
+export async function isCollaborator(repo, login) {
+  try {
+    await run(["api", `repos/${repo}/collaborators/${login}`, "--silent"]);
+    return true;
+  } catch (err) {
+    if (/HTTP 404|Not Found|is not a user/i.test(err.message)) return false;
+    return null;
+  }
 }
 
 // Open issues (not PRs) in one repo matching extra `gh search issues` filters.
@@ -53,19 +142,65 @@ export async function searchIssues(repo, filters) {
   return JSON.parse(out || "[]");
 }
 
-export async function listAuthedLogins() {
-  // `gh auth status` prints human text; parse the account lines (only the ones with a valid keyring token).
-  const out = await run(["auth", "status"]).catch((e) => e.message); // exits non-zero if any account is broken, but still prints to stdout/stderr
-  const logins = [];
-  for (const line of out.split("\n")) {
-    const m = /Logged in to [\w.]+ account ([\w-]+) /.exec(line);
-    if (m && !line.includes("Failed")) logins.push(m[1]);
-  }
-  return logins;
+// Logins gh has stored for github.com, read from its config file: local, instant, no network.
+// `gh auth status` checks every account over the network one after another and was seen live
+// taking 15 minutes, holding up every multi-account command. null if the file can't be read.
+export function storedLogins() {
+  const dir = process.env.GH_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "gh");
+  let text;
+  try { text = readFileSync(join(dir, "hosts.yml"), "utf8"); } catch { return null; }
+  return parseHostsUsers(text);
 }
 
-export async function switchAccount(login) {
-  await run(["auth", "switch", "-u", login]);
+// The `users:` keys under `github.com:` in gh's hosts.yml (gh >= 2.40 multi-account format).
+export function parseHostsUsers(text) {
+  const logins = [];
+  let host = null, usersIndent = -1, childIndent = -1;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    const key = /^\s*([^:\s]+):/.exec(line)?.[1];
+    if (indent === 0) { host = key; usersIndent = -1; continue; }
+    if (host !== "github.com") continue;
+    if (key === "users" && usersIndent < 0) { usersIndent = indent; childIndent = -1; continue; }
+    if (usersIndent >= 0) {
+      if (indent <= usersIndent) { usersIndent = -1; continue; }
+      if (childIndent < 0) childIndent = indent;
+      if (indent === childIndent && key && /^[A-Za-z0-9-]{1,39}$/.test(key)) logins.push(key);
+    }
+  }
+  return [...new Set(logins)];
+}
+
+async function loginsFromAuthStatus() {
+  // gh exits non-zero when any stored account is broken, but still prints the JSON.
+  const out = await withRetry(
+    () => sh("gh", ["auth", "status", "--json", "hosts"]).catch((e) => { if (isTransient(e)) throw e; return e.message; }),
+    { attempts: 4, label: "gh auth status", retryIf: isTransient }
+  );
+  let hosts;
+  try { hosts = JSON.parse(out).hosts; } catch { throw new Error(`can't read \`gh auth status\`: ${out.slice(0, 200)}`); }
+  return (hosts["github.com"] || []).filter((a) => a.state === "success").map((a) => a.login);
+}
+
+// Accounts gh has stored for github.com whose token works and really is that account. Checked
+// in parallel, each capped (AUTOSOLVE_TOKEN_TIMEOUT_MS); a broken or hanging account is left out
+// with a one-line warning instead of stalling or failing the whole command. Once per process.
+let authed = null;
+export function listAuthedLogins() {
+  authed ??= (async () => {
+    const stored = storedLogins();
+    if (!stored?.length) return loginsFromAuthStatus();
+    const checked = await Promise.allSettled(stored.map((login) => checkAccount(login)));
+    const ok = [];
+    checked.forEach((r, i) => {
+      if (r.status === "fulfilled") ok.push(stored[i]);
+      else console.error(`(skipping account ${stored[i]}: ${r.reason.message.split("\n")[0].slice(0, 160)})`);
+    });
+    return ok;
+  })();
+  authed.catch(() => { authed = null; });
+  return authed;
 }
 
 // Issues assigned to the authenticated user, open, across every repo gh can see.
@@ -83,30 +218,23 @@ export async function listAssignedIssues() {
   return JSON.parse(out || "[]");
 }
 
-// Issues assigned to one specific locally-authenticated account, without touching whichever
-// account is currently active (switches, queries, switches back — serialized by the caller).
-export async function listAssignedIssuesFor(login) {
-  const current = await whoami();
-  if (current !== login) await switchAccount(login);
-  try {
-    return await listAssignedIssues();
-  } finally {
-    if (current !== login) await switchAccount(current);
-  }
+export function listAssignedIssuesFor(login) {
+  return as(login, listAssignedIssues);
 }
 
 // Open issues assigned to you across every GitHub account `gh` has stored locally.
+// Parallel is safe: each lookup carries its own token instead of switching gh's active account.
 export async function listAssignedIssuesAllAccounts() {
   const logins = await listAuthedLogins();
-  const results = [];
-  for (const login of logins) {
-    const issues = await listAssignedIssuesFor(login).catch((err) => {
-      results.push({ account: login, error: err.message });
-      return [];
-    });
-    for (const i of issues) results.push({ account: login, ...i });
-  }
-  return results;
+  const perAccount = await Promise.all(
+    logins.map((login) =>
+      listAssignedIssuesFor(login).then(
+        (issues) => issues.map((i) => ({ account: login, ...i })),
+        (err) => [{ account: login, error: err.message }]
+      )
+    )
+  );
+  return perAccount.flat();
 }
 
 export async function viewIssue(repo, number) {
@@ -166,7 +294,6 @@ export async function ensureFork(repo) {
     await withRetry(() => run(["repo", "fork", repo, "--fork-name", forkName, "--clone=false"]), {
       label: `fork ${repo}`,
       attempts: 5,
-      baseMs: 3000,
     }).catch((err) => {
       // A fork that already exists (ours, from a prior run) also surfaces as a 403/422 here —
       // treat "it already exists under our name" as success rather than a failure. (We already
@@ -211,11 +338,32 @@ export async function cloneRepo(repo, destDir, { shallow = true } = {}) {
   await git(["remote", "set-url", "origin", `https://github.com/${repo}.git`], destDir);
 }
 
+// The open PR (if any) whose head is `headOwner:branch` — lets a re-run reuse an existing PR
+// instead of force-pushing over it and then failing on "a pull request already exists".
+export async function findOpenPr(repo, branch, headOwner) {
+  const out = await run([
+    "pr", "list", "--repo", repo, "--head", branch, "--state", "open",
+    "--json", "url,headRepositoryOwner",
+  ]);
+  const prs = JSON.parse(out || "[]");
+  return prs.find((p) => !headOwner || p.headRepositoryOwner?.login?.toLowerCase() === headOwner.toLowerCase())?.url ?? null;
+}
+
 export async function createPr({ repo, cwd, head, base, title, body }) {
-  const out = await withRetry(
-    () => run(["pr", "create", "--repo", repo, "--head", head, "--base", base, "--title", title, "--body", body], { cwd }),
-    { label: `open PR for ${repo}`, attempts: 3 }
-  );
+  let out;
+  try {
+    out = await withRetry(
+      () => run(["pr", "create", "--repo", repo, "--head", head, "--base", base, "--title", title, "--body", body], { cwd }),
+      { label: `open PR for ${repo}`, attempts: 3 }
+    );
+  } catch (err) {
+    // A retry after a timed-out-but-successful create lands here; the PR is real, so return it.
+    if (!/already exists/i.test(err.message)) throw err;
+    const [owner, branch] = head.includes(":") ? head.split(":") : [null, head];
+    const url = await findOpenPr(repo, branch, owner);
+    if (!url) throw err;
+    return url;
+  }
   // gh pr create prints the PR URL as the last line
   const lines = out.split("\n").filter(Boolean);
   return lines[lines.length - 1];
@@ -241,6 +389,31 @@ export async function mergePr(repo, number, { squash = true } = {}) {
   return run(args);
 }
 
+// ---- Maintainer bulk merge -------------------------------------------------------------------
+const PR_FIELDS = "number,title,author,state,url,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+
+export async function listOpenPrs(repo) {
+  return JSON.parse((await run(["pr", "list", "--repo", repo, "--state", "open", "--limit", "500", "--json", PR_FIELDS])) || "[]");
+}
+
+export async function viewPr(repo, number) {
+  return JSON.parse(await run(["pr", "view", String(number), "--repo", repo, "--json", PR_FIELDS]));
+}
+
+// Merge methods the repo allows, in our order of preference.
+export async function mergeMethods(repo) {
+  const r = JSON.parse(await run(["repo", "view", repo, "--json", "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed"]));
+  return [r.squashMergeAllowed && "squash", r.mergeCommitAllowed && "merge", r.rebaseMergeAllowed && "rebase"].filter(Boolean);
+}
+
+// A write: never retried. `matchHead` makes GitHub refuse if the PR's head moved since it was
+// reviewed, so what gets merged is exactly what was listed.
+export async function mergePrAt(repo, number, { method = "squash", matchHead } = {}) {
+  const args = ["pr", "merge", String(number), "--repo", repo, `--${method}`];
+  if (matchHead) args.push("--match-head-commit", matchHead);
+  return run(args);
+}
+
 export async function prStatus(repo, number) {
   const out = await run(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt,url,title"]);
   return JSON.parse(out);
@@ -255,53 +428,18 @@ export async function prMergeStatus(repo, number) {
     "--repo",
     repo,
     "--json",
-    "state,mergeable,mergeStateStatus,url,baseRefName,headRefName,headRepositoryOwner",
+    "state,mergeable,mergeStateStatus,url,baseRefName,headRefName,headRepositoryOwner,mergedBy",
   ]);
   return JSON.parse(out);
 }
 
-// Scans every locally-authenticated account for one with real push/maintainer rights on `repo`
-// (the assignee account used to solve/open the PR almost never has this), and runs `fn` as that
-// account. `fn` receives the maintainer login, or null if none of your accounts qualify.
+// Finds a locally-authenticated account with push/maintainer rights on `repo` (the assignee
+// account that opened the PR almost never has this) and runs `fn(login)` as it, or `fn(null)`
+// if none qualifies. Checks the default account first, then the rest in parallel.
 export async function withMaintainerAccount(repo, fn) {
-  const prevAccount = await whoami();
-  // One try/finally around scan + fn: a network error mid-scan used to leave gh switched to
-  // whichever account was being probed.
-  try {
-    const logins = await listAuthedLogins();
-    let found = null;
-    for (const login of logins) {
-      if (login !== prevAccount) await switchAccount(login).catch(() => {});
-      if (await hasPushAccess(repo).catch(() => false)) {
-        found = login;
-        break;
-      }
-    }
-    return await fn(found);
-  } finally {
-    // Switch unconditionally: asking whoami() first is itself a network call that can fail.
-    await switchAccount(prevAccount).catch(() => {});
-  }
-}
-
-export async function withActingAccount(repo, number, fn) {
-  const prevAccount = await whoami();
-  let actingAccount = prevAccount;
-  try {
-    const assigned = await assignees(repo, number);
-    if (assigned.length === 1) {
-      const authed = await listAuthedLogins();
-      if (authed.includes(assigned[0])) {
-        actingAccount = assigned[0];
-        if (actingAccount !== prevAccount) await switchAccount(actingAccount);
-      }
-    }
-  } catch {
-    // fall through acting as whoever was already active
-  }
-  try {
-    return await fn(actingAccount);
-  } finally {
-    if (actingAccount !== prevAccount) await switchAccount(prevAccount).catch(() => {});
-  }
+  const [logins, current] = await Promise.all([listAuthedLogins(), whoami().catch(() => null)]);
+  const ordered = [...new Set([current, ...logins].filter(Boolean))];
+  const ok = await Promise.all(ordered.map((login) => as(login, () => hasPushAccess(repo)).catch(() => false)));
+  const found = ordered[ok.indexOf(true)] ?? null;
+  return as(found, () => fn(found));
 }

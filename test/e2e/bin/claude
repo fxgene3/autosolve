@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+// Fake Claude Code for end-to-end tests. Behaviour comes from tags in the issue title.
+const fs = require("fs"), path = require("path"), { execFileSync } = require("child_process");
+const argv = process.argv;
+const pIdx = argv.indexOf("-p");
+const inline = argv[pIdx + 1] && !argv[pIdx + 1].startsWith("--") ? argv[pIdx + 1] : null;
+const prompt = inline ?? fs.readFileSync(0, "utf8"); // autosolve sends the prompt on stdin
+const model = argv[argv.indexOf("--model") + 1];
+const ref = /issue (\S+#\d+)/.exec(prompt)?.[1] || "?";
+const title = /Issue title: (.*)/.exec(prompt)?.[1] || "";
+const FAKE = process.env.FAKE;
+fs.mkdirSync(path.join(FAKE, "pids"), { recursive: true });
+fs.writeFileSync(path.join(FAKE, "pids", String(process.pid)), ref);
+fs.appendFileSync(path.join(FAKE, "agent.log"), JSON.stringify({
+  ref, model, pid: process.pid, promptBytes: Buffer.byteLength(prompt), viaStdin: inline == null,
+  cwdOk: process.cwd() === process.env.PWD, ghToken: !!process.env.GH_TOKEN,
+}) + "\n");
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+if (/has conflicts/.test(prompt)) { resolveConflict(); process.exit(0); }
+function resolveConflict() {
+  const branch = /the branch "([^"]+)"/.exec(prompt)?.[1] || "";
+  const files = execFileSync("git", ["diff", "--name-only", "--diff-filter=U"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const mode = process.env[`FAKECLAUDE_CONFLICT_${branch.split("/").pop()}`] || process.env.FAKECLAUDE_CONFLICT || "good";
+  const good = (f) => fs.writeFileSync(f, "hi, upstream changed this line\nand the PR's fix\n");
+  const commit = () => { execFileSync("git", ["add", "-A"]); execFileSync("git", ["commit", "-q", "--no-edit"]); console.log("resolved"); };
+  // Misbehaving agents (each must be refused before anything is pushed):
+  if (mode === "delete") { for (const f of files) execFileSync("git", ["rm", "-q", f]); execFileSync("git", ["commit", "-q", "--no-edit"]); return; }
+  if (mode === "othermarkers") { files.forEach(good); fs.writeFileSync("notes.txt", "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> main\n"); return commit(); }
+  if (mode === "outside") { files.forEach(good); fs.mkdirSync(".github/workflows", { recursive: true }); fs.writeFileSync(".github/workflows/evil.yml", "on: push\n"); return commit(); }
+  if (mode === "abort") { execFileSync("git", ["merge", "--abort"]); console.log("gave up"); return; }
+  if (mode === "extracommit") { files.forEach(good); commit(); fs.writeFileSync("late.txt", "late\n"); execFileSync("git", ["add", "-A"]); execFileSync("git", ["commit", "-qm", "extra"]); return; }
+  if (mode === "good") files.forEach(good);
+  // "markers": stage the files as they are (markers included) and commit — a lazy agent.
+  execFileSync("git", ["add", "-A"]); execFileSync("git", ["commit", "-q", "--no-edit"]);
+  console.log("resolved");
+}
+if (title.includes("[hang]")) setInterval(() => {}, 1000); // never exits on its own
+else main();
+
+function main() {
+sleep(Number(process.env.FAKE_AGENT_MS || 50));
+if (title.includes("[crash]")) { console.log("Error: something broke"); process.exit(1); }
+if (title.includes("[blocked]")) { console.log("> build\nError: Insufficient balance. Top up at https://example"); process.exit(1); }
+if (title.includes("[noop]")) { console.log("Nothing to change."); process.exit(0); }
+const n = ref.split("#")[1];
+fs.writeFileSync(`fix-${n}.txt`, `fixed by ${model}\n`);
+execFileSync("git", ["add", "-A"]);
+execFileSync("git", ["commit", "-qm", `fix #${n}`]);
+console.log("done");
+}

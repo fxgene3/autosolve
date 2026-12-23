@@ -1,0 +1,279 @@
+#!/usr/bin/env node
+// Fake gh for end-to-end tests: just enough of the gh CLI for autosolve, backed by $FAKE/state.json + bare repos.
+const fs = require("fs"), path = require("path"), { execFileSync } = require("child_process");
+const FAKE = process.env.FAKE;
+const S = path.join(FAKE, "state.json"), LOCK = path.join(FAKE, "lock");
+const args = process.argv.slice(2);
+const LOGINS = process.env.FAKEGH_LOGINS.split(",");
+const me = process.env.GH_TOKEN ? process.env.GH_TOKEN.replace(/^tok-/, "") : LOGINS[0];
+fs.appendFileSync(path.join(FAKE, "calls.log"), `${Date.now()} ${me} ${args.filter(a => !a.startsWith("--body")).slice(0, 6).join(" ")}\n`);
+function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+function locked(fn) {
+  for (let i = 0; ; i++) { try { fs.mkdirSync(LOCK); break; } catch { if (i > 5000) throw new Error("lock"); sleep(2); } }
+  holding = true;
+  try { const st = JSON.parse(fs.readFileSync(S, "utf8")); const r = fn(st); const tmp = S + "." + process.pid; fs.writeFileSync(tmp, JSON.stringify(st)); fs.renameSync(tmp, S); return r; }
+  finally { holding = false; fs.rmdirSync(LOCK); }
+}
+const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
+let holding = false;
+const die = (m) => { if (holding) try { fs.rmdirSync(LOCK); } catch {} fs.writeSync(2, m + "\n"); process.exit(1); };
+const out = (v) => { fs.writeSync(1, typeof v === "string" ? v + "\n" : JSON.stringify(v) + "\n"); process.exit(0); };
+const bare = (full) => path.join(FAKE, "git", full + ".git");
+// Fault injection. FAIL_FIRST: every distinct command fails once with a network error, then
+// works (deterministic test of retry coverage). FAIL_RATE: random flakes.
+if (process.env.FAKEGH_FAIL_FIRST) {
+  const key = require("crypto").createHash("sha1").update(args.join("\0") + "|" + me).digest("hex");
+  fs.mkdirSync(path.join(FAKE, "failed"), { recursive: true });
+  try { fs.writeFileSync(path.join(FAKE, "failed", key), "", { flag: "wx" }); die("error connecting to api.github.com"); } catch (e) { if (e.code !== "EEXIST") throw e; }
+}
+if (Math.random() < Number(process.env.FAKEGH_FAIL_RATE || 0)) die("error connecting to api.github.com");
+if (process.env.FAKEGH_LATENCY_MS) sleep(Number(process.env.FAKEGH_LATENCY_MS));
+
+const [a0, a1] = args;
+// FAKEGH_HANG_AUTH_STATUS: `gh auth status` never returns (seen live). FAKEGH_HANG_USER=<login>:
+// that account's token check never returns.
+if (a0 === "auth" && a1 === "status" && process.env.FAKEGH_HANG_AUTH_STATUS) sleep(600000);
+if (a0 === "api" && a1 === "user" && process.env.FAKEGH_HANG_USER === me) sleep(600000);
+if (a0 === "auth" && a1 === "status") out({ hosts: { "github.com": LOGINS.map((l, i) => ({ login: l, state: "success", active: i === 0, host: "github.com" })) } });
+if (a0 === "auth" && a1 === "token") { const u = opt("-u"); if (!LOGINS.includes(u)) die(`no oauth token found for ${u}`); out("tok-" + u); }
+if (a0 === "api" && a1 === "user") out(me);
+// ---- Drips-like bot (FAKEGH_DRIPS=1), modelled on real drips-wave[bot] behaviour: on an
+// assignment to a Wave issue it replies within seconds — accepted with a due date; rejected and
+// removed past FAKEGH_DRIPS_CAP (default 4) Wave assignments per org; or a second assignee is
+// removed. Applied on the next read, so the write response still shows the new assignee.
+const isWave = (i) => (i.labels || []).some((l) => /wave/i.test(l)) || (i.comments || []).some((c) => /wave:application-id/.test(c.body || ""));
+const commentAt = (c, idx) => c.at || new Date(c.fresh ? Date.now() - 60_000 : Date.parse("2026-11-01T00:00:00Z") + idx * 1000).toISOString();
+function settleBots(key) {
+  locked((st) => {
+    const is = st.issues[key];
+    const p = is?.botPending;
+    if (!p) return;
+    delete is.botPending;
+    const add = (body) => (is.comments ||= []).push({ author: { login: "drips-wave[bot]" }, body, at: new Date().toISOString() });
+    if (p.kind === "accept") return add(`Congratulations, @${p.login}! 🎉 Your application was accepted by the repo's maintainers, and the issue is **due on December 23, 2026**.`);
+    is.assignees = is.assignees.filter((a) => a !== p.login);
+    (is.events ||= []).push({ event: "unassigned", assignee: p.login, assigner: "drips-wave[bot]" });
+    if (p.kind === "cap") add(`@maint \`${p.login}\` could not be assigned to this issue because they have reached the maximum of **${p.cap}** accepted assignments per organization in the current wave of the **Stellar** Wave Program. The assignee has been removed. Please choose a different contributor.`);
+    if (p.kind === "one") add(`This issue is assigned to @${is.assignees[0]} via the **Stellar** Wave Program. Other assignees have been removed. To reassign, please unassign the current contributor through Drips Wave first.`);
+  });
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/comments\?/.test(a1)) {
+  const [o, r, , n] = a1.split("/").slice(1); settleBots(`${o}/${r}#${n.split("/")[0]}`);
+  const num = a1.split("/")[4]; const since = Date.parse(decodeURIComponent(/since=([^&]+)/.exec(a1)?.[1] || "1970-01-01"));
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const is = st.issues[`${o}/${r}#${num}`];
+  out((is?.comments || []).map((c, i) => ({ login: c.author?.login, body: c.body, at: commentAt(c, i) })).filter((c) => Date.parse(c.at) >= since).map((c) => JSON.stringify(c)).join("\n"));
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/events/.test(a1)) {
+  const [o, r, , n] = a1.split("/").slice(1); settleBots(`${o}/${r}#${n}`);
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const login = /ascii_downcase\) == "([^"]+)"/.exec(opt("--jq") || "")?.[1];
+  out((st.issues[`${o}/${r}#${n}`]?.events || []).filter((e) => e.event === "unassigned" && (!login || e.assignee.toLowerCase() === login)).map((e) => e.assigner).join("\n"));
+}
+// ---- REST routes used by assignment (path is always args[1]) ----
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/assignees$/.test(a1)) {
+  const [, o, r, , n] = a1.split("/"); const method = opt("-X") || "GET";
+  const who = args.filter((x, i) => args[i - 1] === "-f").map((x) => x.replace(/^assignees\[\]=/, ""));
+  rateLimitEdits();
+  const after = locked((st) => {
+    const is = st.issues[`${o}/${r}#${n}`]; const before = is ? is.assignees.length : 0;
+    const res = applyAssign(st, `${o}/${r}`, n, method === "POST" ? who : [], method === "DELETE" ? who : []);
+    if (process.env.FAKEGH_DRIPS && method === "POST" && is && isWave(is) && res.includes(who[0])) {
+      const cap = Number(process.env.FAKEGH_DRIPS_CAP || 4); const org = o;
+      const held = Object.entries(st.issues).filter(([k, i]) => k.startsWith(org + "/") && k !== `${o}/${r}#${n}` && i.state !== "CLOSED" && isWave(i) && i.assignees.includes(who[0]) && !(i.botPending?.login === who[0] && i.botPending.kind !== "accept")).length;
+      is.botPending = { login: who[0], kind: before >= 1 ? "one" : held >= cap ? "cap" : "accept", cap };
+    }
+    return [...res];
+  });
+  out(after);
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\/comments\?/.test(a1)) {
+  const [o, r] = a1.split("/").slice(1, 3); const since = Date.parse(decodeURIComponent(/since=([^&]+)/.exec(a1)?.[1] || "1970-01-01"));
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const lines = [];
+  for (const [k, i] of Object.entries(st.issues)) {
+    if (!k.startsWith(`${o}/${r}#`)) continue;
+    (i.comments || []).forEach((c, idx) => {
+      const at = commentAt(c, idx);
+      if (Date.parse(at) >= since) lines.push(`${k.split("#")[1]}\t${c.author?.login}\t${at}`);
+    });
+  }
+  out(lines.join("\n"));
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/issues\?/.test(a1)) {
+  const [o, r] = a1.split("/").slice(1, 3); const who = decodeURIComponent(/assignee=([^&]+)/.exec(a1)?.[1] || "");
+  const st = JSON.parse(fs.readFileSync(S, "utf8"));
+  if (who === "*") out(Object.entries(st.issues).filter(([k, i]) => k.startsWith(`${o}/${r}#`) && !i.isPR && i.state === "OPEN" && i.assignees.length)
+    .map(([k, i]) => JSON.stringify({ number: Number(k.split("#")[1]), title: i.title, assignees: i.assignees, labels: i.labels || [] })).join("\n"));
+  out(Object.entries(st.issues).filter(([k, i]) => k.startsWith(`${o}/${r}#`) && !i.isPR && i.state === "OPEN" && i.assignees.includes(who))
+    .map(([k, i]) => `${k.split("#")[1]}\t${i.title}`).join("\n"));
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/collaborators\/[^/]+$/.test(a1)) {
+  const [o, r, , login] = a1.split("/").slice(1); const st = JSON.parse(fs.readFileSync(S, "utf8"));
+  if (!(st.repos[`${o}/${r}`]?.push || []).includes(me)) die("HTTP 403: Must have push access to view repository collaborators.");
+  if ((st.repos[`${o}/${r}`]?.push || []).includes(login)) out("");
+  die("HTTP 404: Not Found");
+}
+if (a0 === "api" && /^repos\/[^/]+\/[^/]+\/branches\//.test(a1)) {
+  const [, o, r, , ...b] = a1.split("/");
+  try { const sha = execFileSync("git", ["ls-remote", bare(`${o}/${r}`), `refs/heads/${b.join("/")}`], { encoding: "utf8" }).split("\t")[0]; if (sha) out(sha); } catch {}
+  die("HTTP 404: Branch not found");
+}
+if (a0 === "api" && /^repos\//.test(a1)) {
+  const full = a1.slice(6); const jq = opt("--jq");
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const repo = st.repos[full];
+  if (!repo) die("HTTP 404: Not Found");
+  if (jq === ".id") out(String(repo.id));
+  if (jq === ".permissions.push") out(String(repo.push.includes(me)));
+  if (jq?.startsWith(".parent.id")) out(repo.parent ? String(repo.parent) : "");
+  die("fake gh: unsupported jq " + jq);
+}
+if (a0 === "issue" && a1 === "view") {
+  settleBots(`${opt("--repo")}#${args[2]}`);
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const key = `${opt("--repo")}#${args[2]}`; const is = st.issues[key];
+  if (!is) die(`GraphQL: Could not resolve to an issue or pull request with the number of ${args[2]}.`);
+  viewRateLimit(args[2]);
+  if (opt("--jq") === ".assignees[].login") out(is.assignees.join("\n"));
+  // like real gh: PR numbers are accepted too (state OPEN/MERGED/CLOSED)
+  // GraphQL (gh issue view) spells bot logins without "[bot]"
+  out({ number: Number(args[2]), title: is.title, body: is.body, comments: (is.comments || []).map(({ fresh, at, ...c }, idx) => ({ ...c, author: c.author && { login: c.author.login.replace(/\[bot\]$/, "") }, createdAt: commentAt({ fresh, at }, idx) })), labels: (is.labels || []).map((name) => ({ name })), url: `https://github.com/${opt("--repo")}/${is.isPR ? "pull" : "issues"}/${args[2]}`, state: is.state, assignees: is.assignees.map((login) => ({ login })) });
+}
+if (a0 === "search" && a1 === "issues") {
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const who = opt("--assignee"); const login = who === "@me" ? me : who;
+  const commenter = opt("--commenter"); const repoF = opt("--repo"); const owner = opt("--owner"); const state = (opt("--state") || "open").toUpperCase();
+  out(Object.entries(st.issues).filter(([k, i]) => !i.isPR && (i.state || "OPEN") === state && (!repoF || k.startsWith(repoF + "#")) && (!owner || k.startsWith(owner + "/"))
+      && (commenter ? (i.comments || []).some((c) => c.author?.login === commenter && !c.fresh) : i.assignees.includes(login))
+      && !(i.freshAssign && !commenter)).map(([k, i]) => {
+    const [repo, n] = k.split("#"); return { repository: { nameWithOwner: repo }, number: Number(n), title: i.title, url: "", updatedAt: "", labels: (i.labels || []).map((name) => ({ name })), assignees: i.assignees.map((l) => ({ login: l })) };
+  }));
+}
+if (a0 === "repo" && a1 === "view") {
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const repo = st.repos[args[2]]; if (!repo) die("GraphQL: Could not resolve to a Repository");
+  if ((opt("--json") || "").includes("squashMergeAllowed")) out({ squashMergeAllowed: !repo.noSquash, mergeCommitAllowed: true, rebaseMergeAllowed: true });
+  if (opt("--jq") === ".defaultBranchRef.name") out("main"); out({ name: args[2].split("/")[1] });
+}
+if (a0 === "repo" && a1 === "fork") {
+  const src = args[2], name = opt("--fork-name"), full = `${me}/${name}`;
+  sleep(Number(process.env.FAKEGH_FORK_MS || 0));
+  locked((st) => {
+    if (st.repos[full]) die(`HTTP 422: name already exists on this account`);
+    execFileSync("git", ["clone", "-q", "--bare", bare(src), bare(full)]);
+    st.repos[full] = { id: Math.floor(Math.random() * 1e9), push: [me], parent: st.repos[src].id };
+  });
+  out(`✓ Created fork ${full}`);
+}
+if (a0 === "repo" && a1 === "clone") {
+  const dd = args.indexOf("--"); const extra = dd >= 0 ? args.slice(dd + 1) : [];
+  try { execFileSync("git", ["clone", "-q", ...extra, `file://${bare(args[2])}`, args[3]], { stdio: "pipe" }); } catch (e) { die(String(e.stderr)); }
+  out("");
+}
+if (a0 === "pr" && a1 === "list") {
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const head = opt("--head");
+  const full = (opt("--json") || "").includes("mergeable");
+  out(st.prs.filter((p) => p.repo === opt("--repo") && p.state === "OPEN" && (!head || p.branch === head))
+    .map((p) => full ? prJson(p) : ({ number: p.number, title: p.title, url: p.url, headRefName: p.branch, headRepositoryOwner: { login: p.headOwner }, isDraft: false, createdAt: "" })));
+}
+if (a0 === "pr" && a1 === "create") {
+  const repo = opt("--repo"), head = opt("--head"); const [headOwner, branch] = head.includes(":") ? head.split(":") : [repo.split("/")[0], head];
+  const url = locked((st) => {
+    const target = st.repos[repo];
+    const headRepo = headOwner === repo.split("/")[0] ? repo : Object.keys(st.repos).find((k) => k.startsWith(headOwner + "/") && st.repos[k].parent === target.id);
+    let sha = ""; try { sha = execFileSync("git", ["ls-remote", bare(headRepo), `refs/heads/${branch}`], { encoding: "utf8" }); } catch {}
+    if (!sha) die("pull request create failed: GraphQL: Head sha can't be blank");
+    if (st.prs.some((p) => p.repo === repo && p.branch === branch && p.headOwner === headOwner && p.state === "OPEN")) die(`a pull request for branch "${head}" into branch "main" already exists`);
+    const number = st.prs.length + 1; const url = `https://github.com/${repo}/pull/${number}`;
+    st.prs.push({ number, repo, branch, headOwner, author: me, title: opt("--title"), url, state: "OPEN", sha: sha.split("\t")[0] });
+    return url;
+  });
+  out(`Creating pull request\n${url}`);
+}
+// ---- PR model: mergeability is computed with git (merge-tree of fork head vs upstream main);
+// a push to the head re-runs CI (checks go "pending" until FAKEGH_CI_INSTANT); GitHub refuses
+// drafts, DIRTY, BLOCKED (required review), disallowed merge methods and a stale --match-head-commit.
+function headSha(p) {
+  const fork = Object.keys(JSON.parse(fs.readFileSync(S, "utf8")).repos).find((k) => k === `${p.headOwner}/${p.repo.split("/")[1]}`) || p.repo;
+  try { return execFileSync("git", ["ls-remote", bare(fork), `refs/heads/${p.branch}`], { encoding: "utf8" }).split("\t")[0]; } catch { return ""; }
+}
+function prFacts(p) {
+  if (p.state !== "OPEN") return { mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN", sha: p.mergedSha || p.sha, checks: p.checks };
+  const sha = headSha(p);
+  const mt = path.join(FAKE, "mt.git");
+  if (!fs.existsSync(mt)) execFileSync("git", ["init", "-q", "--bare", mt]);
+  const fork = `${p.headOwner}/${p.repo.split("/")[1]}`;
+  execFileSync("git", ["fetch", "-q", "-f", bare(p.repo), "main:refs/up/main"], { cwd: mt });
+  execFileSync("git", ["fetch", "-q", "-f", bare(fork), `${p.branch}:refs/pr/${p.number}`], { cwd: mt });
+  let clean = true;
+  try { execFileSync("git", ["merge-tree", "--write-tree", "refs/up/main", `refs/pr/${p.number}`], { cwd: mt, stdio: "pipe" }); } catch { clean = false; }
+  const checks = sha !== p.sha && !process.env.FAKEGH_CI_INSTANT ? "pending" : p.checks;
+  const mergeable = clean ? "MERGEABLE" : "CONFLICTING";
+  const mergeStateStatus = p.draft ? "DRAFT" : !clean ? "DIRTY" : p.requiredReview ? "BLOCKED" : checks !== "passing" ? "UNSTABLE" : "CLEAN";
+  return { mergeable, mergeStateStatus, sha, checks };
+}
+function rollup(c) { return [{ __typename: "CheckRun", name: "ci", status: c === "pending" ? "IN_PROGRESS" : "COMPLETED", conclusion: c === "pending" ? "" : c === "passing" ? "SUCCESS" : "FAILURE" }]; }
+function prJson(p) {
+  const f = prFacts(p);
+  return { number: p.number, state: p.state, mergeable: f.mergeable, mergeStateStatus: f.mergeStateStatus, url: p.url, baseRefName: "main", headRefName: p.branch, headRefOid: f.sha,
+    headRepositoryOwner: { login: p.headOwner }, headRepository: { name: p.repo.split("/")[1] }, isCrossRepository: p.headOwner !== p.repo.split("/")[0],
+    author: { login: p.author }, isDraft: !!p.draft, reviewDecision: p.changesRequested ? "CHANGES_REQUESTED" : p.requiredReview ? "REVIEW_REQUIRED" : "", statusCheckRollup: rollup(f.checks),
+    mergedBy: p.mergedBy ? { login: p.mergedBy } : null, title: p.title, maintainerCanModify: p.maintainerCanModify !== false };
+}
+if (a0 === "pr" && a1 === "view") {
+  const st = JSON.parse(fs.readFileSync(S, "utf8")); const p = st.prs.find((x) => x.repo === opt("--repo") && x.number === Number(args[2]));
+  if (!p) die("GraphQL: Could not resolve to a PullRequest");
+  out(prJson(p));
+}
+if (a0 === "pr" && a1 === "merge") {
+  const repo = opt("--repo"), n = Number(args[2]);
+  locked((st) => {
+    const p = st.prs.find((x) => x.repo === repo && x.number === n);
+    if (!p) die("GraphQL: Could not resolve to a PullRequest");
+    if (p.state !== "OPEN") die(`Pull request ${repo}#${n} was already merged or closed`);
+    if (!(st.repos[repo]?.push || []).includes(me)) die("GraphQL: maint does not have the correct permissions to execute `MergePullRequest`");
+    const f = prFacts(p);
+    if (p.draft) die(`Pull request ${repo}#${n} is still a draft`);
+    if (f.mergeable === "CONFLICTING") die("Pull request is not mergeable: the merge commit cannot be cleanly created.");
+    if (p.requiredReview) die("GraphQL: At least 1 approving review is required by reviewers with write access. (mergePullRequest)");
+    const method = args.includes("--squash") ? "squash" : args.includes("--rebase") ? "rebase" : "merge";
+    if (method === "squash" && st.repos[repo].noSquash) die("GraphQL: Squash merges are not allowed on this repository. (mergePullRequest)");
+    const match = opt("--match-head-commit");
+    if (match && match !== f.sha) die("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)");
+    let markers = false;
+    try { execFileSync("git", ["grep", "-q", "<<<<<<<", `refs/pr/${n}`], { cwd: path.join(FAKE, "mt.git"), stdio: "pipe" }); markers = true; } catch {}
+    Object.assign(p, { state: "MERGED", mergedBy: me, mergedSha: f.sha, mergedChecks: f.checks, mergedWithMarkers: markers, method });
+  });
+  out(`✓ Merged pull request ${repo}#${n}`);
+}
+
+// ---- assignment model (GitHub rules): assignable = push access or commented on the issue;
+// others are silently ignored; max 10 assignees; search can't see comments marked fresh
+// (index lag). Rate limits are injected via FAKEGH_EDIT_RATE (edits per window before 403s)
+// and FAKEGH_VIEW_RATELIMIT (issue numbers whose first 2 reads 403).
+function canAssign(st, repo, issue, login) {
+  return (st.repos[repo]?.push || []).includes(login) || (issue.comments || []).some((c) => c.author?.login === login);
+}
+function applyAssign(st, repo, n, add, remove) {
+  const is = st.issues[`${repo}#${n}`];
+  if (!is) die(`GraphQL: Could not resolve to an issue or pull request with the number of ${n}.`);
+  for (const l of remove) is.assignees = is.assignees.filter((a) => a.toLowerCase() !== l.toLowerCase());
+  for (const l of add) if (!is.assignees.includes(l) && is.assignees.length < 10 && canAssign(st, repo, is, l)) is.assignees.push(l);
+  return is.assignees;
+}
+function rateLimitEdits() {
+  const lim = Number(process.env.FAKEGH_EDIT_RATE || 0);
+  if (!lim) return;
+  const f = path.join(FAKE, "edit-times"); const now = Date.now(); const win = Number(process.env.FAKEGH_EDIT_WINDOW_MS || 3000);
+  const times = (fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map(Number) : []).filter((t) => now - t < win);
+  if (times.length >= lim) die("HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.");
+  times.push(now); fs.writeFileSync(f, times.join("\n"));
+}
+function viewRateLimit(n) {
+  const list = String(process.env.FAKEGH_VIEW_RATELIMIT || "").split(",").filter(Boolean);
+  if (!list.includes(String(n))) return;
+  const f = path.join(FAKE, `viewrl-${n}`); const c = fs.existsSync(f) ? Number(fs.readFileSync(f, "utf8")) : 0;
+  fs.writeFileSync(f, String(c + 1));
+  if (c < 2) die("HTTP 403: API rate limit exceeded for user ID 1.");
+}
+if (a0 === "issue" && a1 === "edit") {
+  rateLimitEdits();
+  const repo = opt("--repo"), n = args[2];
+  locked((st) => applyAssign(st, repo, n, opt("--add-assignee") ? [opt("--add-assignee")] : [], opt("--remove-assignee") ? [opt("--remove-assignee")] : []));
+  out(`https://github.com/${repo}/issues/${n}`);
+}
+die("fake gh: unsupported " + args.join(" "));

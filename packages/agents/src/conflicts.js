@@ -1,10 +1,10 @@
 import { existsSync, createWriteStream } from "node:fs";
 import { join } from "node:path";
-import * as gh from "./gh.js";
-import * as store from "./store.js";
-import { withRetry } from "./retry.js";
-import { sh, as } from "./exec.js";
-import { isStopping } from "./lifecycle.js";
+import * as gh from "@autosolve/core/gh";
+import * as store from "@autosolve/core/store";
+import { withRetry } from "@autosolve/core/retry";
+import { sh, as } from "@autosolve/core/exec";
+import { isStopping } from "@autosolve/core/lifecycle";
 import { runAgent } from "./solve.js";
 
 // Conflict resolution gets the stronger model unconditionally — a wrong resolution silently

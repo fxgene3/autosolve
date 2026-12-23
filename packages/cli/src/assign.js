@@ -1,5 +1,5 @@
-import * as gh from "./gh.js";
-import * as wave from "./wave.js";
+import * as gh from "@autosolve/core/gh";
+import * as wave from "@autosolve/core/wave";
 
 export function validate(repo, login, numbers = []) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return `expected "<owner>/<repo>", got "${repo}"`;

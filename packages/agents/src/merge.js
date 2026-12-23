@@ -5,12 +5,12 @@
 import { createWriteStream, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import * as gh from "./gh.js";
-import * as store from "./store.js";
-import { sh, as } from "./exec.js";
-import { withRetry } from "./retry.js";
+import * as gh from "@autosolve/core/gh";
+import * as store from "@autosolve/core/store";
+import { sh, as } from "@autosolve/core/exec";
+import { withRetry } from "@autosolve/core/retry";
 import { runAgent } from "./solve.js";
-import { isStopping } from "./lifecycle.js";
+import { isStopping } from "@autosolve/core/lifecycle";
 
 const CONFLICT_MODEL = "claude-sonnet-5-5";
 const CONFLICT_ALLOW = ["add", "commit", "status", "diff", "log", "show", "ls-files"]

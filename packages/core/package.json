@@ -1,0 +1,12 @@
+{
+  "name": "@autosolve/core",
+  "version": "0.1.0",
+  "description": "GitHub access (per-call account tokens), retries, local run storage, shutdown handling, Drips Wave rules.",
+  "type": "module",
+  "exports": {
+    "./*": "./src/*.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

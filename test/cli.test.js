@@ -5,7 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const cli = new URL("../bin/autosolve.js", import.meta.url).pathname;
+const cli = new URL("../packages/cli/bin/autosolve.js", import.meta.url).pathname;
 const run = (...args) => execFileSync(process.execPath, [cli, ...args], {
   encoding: "utf8",
   env: { ...process.env, AUTOSOLVE_HOME: mkdtempSync(join(tmpdir(), "autosolve-cli-")) },

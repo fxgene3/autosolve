@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, writeFileSync, chmodSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
-import * as gh from "./gh.js";
-import * as store from "./store.js";
-import { withRetry } from "./retry.js";
-import { sh, as, withoutGithubTokens } from "./exec.js";
-import { checkpoint, isStopping, track, killTree, InterruptedError } from "./lifecycle.js";
+import * as gh from "@autosolve/core/gh";
+import * as store from "@autosolve/core/store";
+import { withRetry } from "@autosolve/core/retry";
+import { sh, as, withoutGithubTokens } from "@autosolve/core/exec";
+import { checkpoint, isStopping, track, killTree, InterruptedError } from "@autosolve/core/lifecycle";
 
 // Fast by default: most of these issues are small, well-specified bugs, not architecture work.
 // Callers can still override with an explicit model for anything that looks gnarlier.

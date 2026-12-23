@@ -11,7 +11,7 @@ const home = mkdtempSync(join(tmpdir(), "autosolve-test-"));
 process.env.AUTOSOLVE_HOME = home;
 const legacy = [{ id: "aaaaaaaa", repo: "o/r", issue: "o/r#1", status: "done", prUrl: "u", startedAt: "2026-01-01T00:00:00Z" }];
 writeFileSync(join(home, "runs.json"), JSON.stringify(legacy));
-const store = await import("../src/store.js");
+const store = await import("@autosolve/core/store");
 
 test("migrates legacy runs.json into one file per run, keeping a backup", () => {
   assert.equal(store.getRun("aaaaaaaa").issue, "o/r#1");
@@ -20,7 +20,7 @@ test("migrates legacy runs.json into one file per run, keeping a backup", () => 
 });
 
 test("parallel processes don't lose each other's runs (old runs.json did)", async () => {
-  const child = `const s = await import(${JSON.stringify(new URL("../src/store.js", import.meta.url).href)});
+  const child = `const s = await import(${JSON.stringify(import.meta.resolve("@autosolve/core/store"))});
     for (let i = 0; i < 40; i++) { const r = s.createRun({ repo: "o/r", issue: "o/r#" + i, branch: "b" }); s.updateRun(r.id, { status: "done" }); }`;
   await Promise.all(Array.from({ length: 6 }, () => exec(process.execPath, ["--input-type=module", "-e", child], { env: { ...process.env } })));
   const runs = store.listRuns();
@@ -43,7 +43,7 @@ test("a dead running run is reaped to interrupted (not counted as a failure)", (
 
 test("issue lock: a live holder blocks a second claim; a dead holder's lock is taken over", async () => {
   const { spawn } = await import("node:child_process");
-  const url = JSON.stringify(new URL("../src/store.js", import.meta.url).href);
+  const url = JSON.stringify(import.meta.resolve("@autosolve/core/store"));
   // Child takes the lock and holds it until killed.
   const holder = spawn(process.execPath, ["--input-type=module", "-e",
     `const s = await import(${url}); s.claimIssue("o/r#77"); console.log("held"); setInterval(() => {}, 1000);`],
@@ -61,7 +61,7 @@ test("issue lock: a live holder blocks a second claim; a dead holder's lock is t
 test("issue lock under contention: never two holders at once (12 processes racing)", async () => {
   const { spawn } = await import("node:child_process");
   const { mkdtempSync, appendFileSync, readFileSync } = await import("node:fs");
-  const url = JSON.stringify(new URL("../src/store.js", import.meta.url).href);
+  const url = JSON.stringify(import.meta.resolve("@autosolve/core/store"));
   const logf = join(mkdtempSync(join(tmpdir(), "lockrace-")), "log");
   const child = `const s = await import(${url}); const fs = await import("node:fs");
     for (let i = 0; i < 30; i++) {

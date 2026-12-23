@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 process.env.AUTOSOLVE_HOME = mkdtempSync(join(tmpdir(), "autosolve-test-"));
-const { checkoutBranch } = await import("../src/solve.js");
+const { checkoutBranch } = await import("@autosolve/agents/solve");
 
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
 

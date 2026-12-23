@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { mergeWorld } from "./e2e/merge-world.js";
-import { parseSelection, ciState } from "../src/merge.js";
+import { parseSelection, ciState } from "@autosolve/agents/merge";
 
 const ENV = { FAKECLAUDE_CONFLICT_5: "markers", AUTOSOLVE_MERGE_POLL_MS: "50" };
 const merged = (w) => w.merged();

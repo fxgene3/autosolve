@@ -211,7 +211,7 @@ function prJson(p) {
   const f = prFacts(p);
   return { number: p.number, state: p.state, mergeable: f.mergeable, mergeStateStatus: f.mergeStateStatus, url: p.url, baseRefName: "main", headRefName: p.branch, headRefOid: f.sha,
     headRepositoryOwner: { login: p.headOwner }, headRepository: { name: p.repo.split("/")[1] }, isCrossRepository: p.headOwner !== p.repo.split("/")[0],
-    author: { login: p.author }, isDraft: !!p.draft, reviewDecision: p.requiredReview ? "REVIEW_REQUIRED" : "", statusCheckRollup: rollup(f.checks),
+    author: { login: p.author }, isDraft: !!p.draft, reviewDecision: p.changesRequested ? "CHANGES_REQUESTED" : p.requiredReview ? "REVIEW_REQUIRED" : "", statusCheckRollup: rollup(f.checks),
     mergedBy: p.mergedBy ? { login: p.mergedBy } : null, title: p.title, maintainerCanModify: p.maintainerCanModify !== false };
 }
 if (a0 === "pr" && a1 === "view") {

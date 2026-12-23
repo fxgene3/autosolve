@@ -21,7 +21,15 @@ function resolveConflict() {
   const branch = /the branch "([^"]+)"/.exec(prompt)?.[1] || "";
   const files = execFileSync("git", ["diff", "--name-only", "--diff-filter=U"], { encoding: "utf8" }).split("\n").filter(Boolean);
   const mode = process.env[`FAKECLAUDE_CONFLICT_${branch.split("/").pop()}`] || process.env.FAKECLAUDE_CONFLICT || "good";
-  if (mode === "good") for (const f of files) fs.writeFileSync(f, "hi, upstream changed this line\nand the PR's fix\n");
+  const good = (f) => fs.writeFileSync(f, "hi, upstream changed this line\nand the PR's fix\n");
+  const commit = () => { execFileSync("git", ["add", "-A"]); execFileSync("git", ["commit", "-q", "--no-edit"]); console.log("resolved"); };
+  // Misbehaving agents (each must be refused before anything is pushed):
+  if (mode === "delete") { for (const f of files) execFileSync("git", ["rm", "-q", f]); execFileSync("git", ["commit", "-q", "--no-edit"]); return; }
+  if (mode === "othermarkers") { files.forEach(good); fs.writeFileSync("notes.txt", "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> main\n"); return commit(); }
+  if (mode === "outside") { files.forEach(good); fs.mkdirSync(".github/workflows", { recursive: true }); fs.writeFileSync(".github/workflows/evil.yml", "on: push\n"); return commit(); }
+  if (mode === "abort") { execFileSync("git", ["merge", "--abort"]); console.log("gave up"); return; }
+  if (mode === "extracommit") { files.forEach(good); commit(); fs.writeFileSync("late.txt", "late\n"); execFileSync("git", ["add", "-A"]); execFileSync("git", ["commit", "-qm", "extra"]); return; }
+  if (mode === "good") files.forEach(good);
   // "markers": stage the files as they are (markers included) and commit — a lazy agent.
   execFileSync("git", ["add", "-A"]); execFileSync("git", ["commit", "-q", "--no-edit"]);
   console.log("resolved");

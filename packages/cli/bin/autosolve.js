@@ -436,14 +436,17 @@ program
     for (const r of rows) counts[MERGE_LABEL[r.status]] = (counts[MERGE_LABEL[r.status]] || 0) + 1;
     console.log(`${repo}: ${rows.length} open PR(s) — ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ") || "none"} (merging as ${maintainer}; · = can't be merged by this tool)`);
     printMergeList(rows);
-    if (!rows.some((r) => r.selectable)) return console.log("\nNothing mergeable.");
+    // With --yes, carry on: every pick from the saved list still gets a result line and a log entry.
+    if (!opts.yes && !rows.some((r) => r.selectable)) return console.log("\nNothing mergeable.");
 
     let picks;
+    let listedRows = rows;
     let includeFailingCi = !!opts.includeFailingCi;
     if (opts.yes) {
       const saved = store.loadPlan(key);
       if (!saved) { process.exitCode = 1; return console.log("\nNo saved list for this repo (or it's over 24h old) — run without --yes first."); }
       const listed = saved.items;
+      listedRows = listed;
       const { numbers, bad } = parseSelection(selection.join(" "), listed);
       if (bad.length || !numbers.length) { process.exitCode = 1; return console.log(`\nGive what to merge: PR numbers, ranges (3-9), "ready" or "all".${bad.length ? ` Not understood: ${bad.join(" ")}` : ""}`); }
       const missing = numbers.filter((n) => !listed.some((r) => r.number === n));
@@ -479,12 +482,16 @@ program
     if (!out) { process.exitCode = 1; return console.log(`None of your synced accounts can merge in ${repo}.`); }
     if (out.error) { process.exitCode = 1; return console.log(out.error); }
     const batch = store.newBatchId();
-    store.appendAssignLog(out.results.map((r) => ({ at: new Date().toISOString(), batch, repo, number: r.number, login: rows.find((x) => x.number === r.number)?.author || "?", action: "merge", by: out.maintainer, ok: !!r.ok, result: r.msg, sha: r.sha || null })));
+    store.appendAssignLog(out.results.map((r) => ({ at: new Date().toISOString(), batch, repo, number: r.number, login: listedRows.find((x) => x.number === r.number)?.author || rows.find((x) => x.number === r.number)?.author || "?", action: "merge", by: out.maintainer, ok: !!r.ok, result: r.msg, sha: r.sha || null })));
     store.dropPlan(key);
     const ok = out.results.filter((r) => r.ok);
-    const notDone = out.results.filter((r) => !r.ok);
-    console.log(`\n${ok.length}/${out.results.length} merged (as ${out.maintainer}, ${out.method}; batch ${batch}).${notDone.length ? ` Not merged: ${notDone.map((r) => `#${r.number}`).join(", ")}.` : ""}`);
-    if (notDone.length) process.exitCode = 1;
+    const already = out.results.filter((r) => r.already);
+    const notDone = out.results.filter((r) => !r.ok && !r.already);
+    const counted = out.results.length - already.length;
+    if (out.results.length) console.log(`\n${ok.length}/${counted} merged (as ${out.maintainer}, ${out.method}; batch ${batch}).${already.length ? ` Already merged elsewhere: ${already.map((r) => `#${r.number}`).join(", ")}.` : ""}${notDone.length ? ` Not merged: ${notDone.map((r) => `#${r.number}`).join(", ")}.` : ""}`);
+    if (!picks.length && !already.length) console.log("Nothing from your selection could be merged.");
+    if (out.interrupted) process.exitCode = 130;
+    else if (notDone.length || (!ok.length && !already.length)) process.exitCode = 1;
   });
 
 program

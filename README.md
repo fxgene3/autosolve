@@ -1,4 +1,4 @@
-# autosolve-cli
+# autosolve
 
 Assigned GitHub issues → pull requests. Each solve clones the repo (forking if you can't push), runs a coding agent (Claude Code, or any model via opencode), commits, pushes and opens a PR.
 
@@ -6,7 +6,25 @@ Assigned GitHub issues → pull requests. Each solve clones the repo (forking if
 
 - Node ≥ 20, `git`, and [`gh`](https://cli.github.com) logged in (`gh auth login`, once per account) with `gh auth setup-git` so git pushes use gh's credentials
 - `claude` (Claude Code) and/or `opencode` on `PATH`
-- `npm install`
+- `npm install`, then `npm link` to put `autosolve` on your `PATH` (undo: `npm unlink -g autosolve`)
+
+## Start here
+
+- `autosolve`: opens a numbered menu of everything below. Anything that changes GitHub is previewed first and applied only after you type `y`.
+- `autosolve run agents [--accounts N] [--concurrency N] [--dry-run]`: solves every assigned issue across all `gh` accounts (default 3 accounts × 4 solves in parallel).
+- `autosolve run issue owner/repo#123`: solves one issue.
+
+## Layout
+
+One repo, three npm workspace packages. Each one depends only on the packages below it, and a test (`test/boundaries.test.js`) fails if that ever breaks.
+
+| package | what it does | uses |
+|---|---|---|
+| `packages/core` (`@autosolve/core`) | GitHub access with per-call account tokens, accounts read from gh's `hosts.yml`, retries, local run storage, Ctrl-C handling, Drips Wave rules | — |
+| `packages/agents` (`@autosolve/agents`) | the agent work: solve an issue into a PR, resolve conflicts, bulk merge | core |
+| `packages/cli` (`@autosolve/cli`) | the `autosolve` command, the menu, chat, and assignment planning | core, agents |
+
+Packages import each other by name, e.g. `import * as gh from "@autosolve/core/gh"`. Any file in a package's `src/` can be imported this way.
 
 ## Commands
 
@@ -105,4 +123,4 @@ Run statuses: `running`, `done`, `failed`, `blocked` (agent can't run: usage lim
 
 ## Tests
 
-`npm test` (~20 s): unit tests, plus end-to-end tests (`test/e2e.test.js`) that run the real CLI against a fake GitHub: a fake `gh` and `claude` on `PATH`, and local bare repos via git `insteadOf`, so nothing touches github.com. An assignment scenario (`test/e2e/assign-world.js`) covers 32 issues with known correct outcomes, including search lag, look-alike comments, taken/full/closed issues, PRs and rate limits. Solve scenarios: fork and direct-push solves, PR reuse, every gh call failing once, out of credits, a hung agent, Ctrl-C mid-batch, two concurrent `solve-all`s, and a huge issue thread.
+`npm test` (~35 s, runs every package's tests together): unit tests, plus end-to-end tests (`test/e2e.test.js`) that run the real CLI against a fake GitHub: a fake `gh` and `claude` on `PATH`, and local bare repos via git `insteadOf`, so nothing touches github.com. An assignment scenario (`test/e2e/assign-world.js`) covers 32 issues with known correct outcomes, including search lag, look-alike comments, taken/full/closed issues, PRs and rate limits. Solve scenarios: fork and direct-push solves, PR reuse, every gh call failing once, out of credits, a hung agent, Ctrl-C mid-batch, two concurrent `solve-all`s, and a huge issue thread.

@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { existsSync, readFileSync } from "node:fs";
-import * as gh from "../src/gh.js";
-import * as store from "../src/store.js";
-import { solveIssue } from "../src/solve.js";
+import * as gh from "@autosolve/core/gh";
+import * as store from "@autosolve/core/store";
+import { solveIssue } from "@autosolve/agents/solve";
 import { startChat } from "../src/chat.js";
 import { startMenu } from "../src/menu.js";
 import { validate, planAssignments, applyPlan, planMany, waveCap } from "../src/assign.js";
-import * as wave from "../src/wave.js";
-import { listForMerge, parseSelection, mergePicked } from "../src/merge.js";
+import * as wave from "@autosolve/core/wave";
+import { listForMerge, parseSelection, mergePicked } from "@autosolve/agents/merge";
 import { createInterface } from "node:readline/promises";
-import { connectedRepos, checkAllMergeStatus, resolveAllConflicts } from "../src/conflicts.js";
-import { installSignalHandlers, isStopping } from "../src/lifecycle.js";
+import { connectedRepos, checkAllMergeStatus, resolveAllConflicts } from "@autosolve/agents/conflicts";
+import { installSignalHandlers, isStopping } from "@autosolve/core/lifecycle";
 
 installSignalHandlers();
 

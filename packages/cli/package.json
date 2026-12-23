@@ -1,0 +1,20 @@
+{
+  "name": "@autosolve/cli",
+  "version": "0.1.0",
+  "description": "The autosolve command: run agents, menu, chat, assign, merge-many. Uses @autosolve/core and @autosolve/agents.",
+  "type": "module",
+  "exports": {
+    "./*": "./src/*.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@autosolve/core": "0.1.0",
+    "@autosolve/agents": "0.1.0",
+    "commander": "^12.1.0"
+  },
+  "bin": {
+    "autosolve": "./bin/autosolve.js"
+  }
+}

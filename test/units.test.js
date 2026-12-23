@@ -4,10 +4,10 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 process.env.AUTOSOLVE_HOME = mkdtempSync(join(tmpdir(), "autosolve-test-"));
-const { route, runTool } = await import("../src/chat.js");
-const { detectBlocked, lastLine, ALLOWED_GIT, extractFileHints, parseIssueRef } = await import("../src/solve.js");
-const { as, currentAccount, withoutGithubTokens } = await import("../src/exec.js");
-const { validate } = await import("../src/assign.js");
+const { route, runTool } = await import("@autosolve/cli/chat");
+const { detectBlocked, lastLine, ALLOWED_GIT, extractFileHints, parseIssueRef } = await import("@autosolve/agents/solve");
+const { as, currentAccount, withoutGithubTokens } = await import("@autosolve/core/exec");
+const { validate } = await import("@autosolve/cli/assign");
 
 test("chat parser routes by first word (old one misrouted these)", () => {
   assert.deepEqual(route("solve acme/issue-tracker#3"), ["start_solve", { ref: "acme/issue-tracker#3" }]);
@@ -65,7 +65,7 @@ test("parsers and validators", () => {
 });
 
 test("request detection: real phrasings in, look-alikes out", async () => {
-  const { classifyComment } = await import("../src/assign.js");
+  const { classifyComment } = await import("@autosolve/cli/assign");
   const yes = [
     "I would be happy to handle this issue.", "Hi! I'd love to take on this issue.", "Can I take this one?",
     "Let me work on this please", "I'm interested in this, could you assign me?", "please assign", "/assign",
@@ -83,7 +83,7 @@ test("request detection: real phrasings in, look-alikes out", async () => {
 });
 
 test("resolveNames: exact, tight, prefix, ambiguous, too short", async () => {
-  const { resolveNames } = await import("../src/assign.js");
+  const { resolveNames } = await import("@autosolve/cli/assign");
   const commenters = ["dev-kiki0", "anthoniamomodu52-hash", "johnsaviour56-ship-it", "johnsmith", "samuelisi", "samuelisiguzor-x", "smartdev-stack-1", "smartdevteam99"];
   const r = Object.fromEntries(resolveNames(["Dev-kiki", "Anthoniamomodu", "johnsaviour", "john", "samuelisi", "smartdev", "nobody"], commenters).map((x) => [x.name, x]));
   assert.equal(r["Dev-kiki"].login, "dev-kiki0");
@@ -99,7 +99,7 @@ test("resolveNames: exact, tight, prefix, ambiguous, too short", async () => {
 });
 
 test("parseHostsUsers: github.com users only, nested keys ignored, legacy format gives none", async () => {
-  const { parseHostsUsers } = await import("../src/gh.js");
+  const { parseHostsUsers } = await import("@autosolve/core/gh");
   const yml = [
     "github.com:", "    git_protocol: https", "    users:", "        alice:", "            oauth_token: x", "        Bob-2:", "    user: alice",
     "ghe.corp.com:", "    users:", "        carol:",

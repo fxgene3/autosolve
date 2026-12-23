@@ -1,8 +1,8 @@
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import * as gh from "./gh.js";
-import * as store from "./store.js";
-import { solveIssue, parseIssueRef } from "./solve.js";
+import * as gh from "@autosolve/core/gh";
+import * as store from "@autosolve/core/store";
+import { solveIssue, parseIssueRef } from "@autosolve/agents/solve";
 import * as assign from "./assign.js";
 
 const TOOLS = [

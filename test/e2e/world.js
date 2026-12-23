@@ -7,7 +7,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 
 const BIN = new URL("./bin", import.meta.url).pathname;
-export const CLI = new URL("../../bin/autosolve.js", import.meta.url).pathname;
+export const CLI = new URL("../../packages/cli/bin/autosolve.js", import.meta.url).pathname;
 
 export function makeWorld({ logins, repos, issues }) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "autosolve-e2e-")));

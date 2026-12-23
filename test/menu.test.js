@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 process.env.AUTOSOLVE_HOME = mkdtempSync(join(tmpdir(), "autosolve-menu-"));
-const { startMenu, expandNumbers, choices, render } = await import("../src/menu.js");
+const { startMenu, expandNumbers, choices, render } = await import("@autosolve/cli/menu");
 
 // Scripted session: answers in order; exec records argv and returns canned output.
 function session(answers, outputs = {}) {

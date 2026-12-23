@@ -4,7 +4,7 @@
 // It prints the command it runs, so people learn the short form as they go.
 import { createInterface } from "node:readline/promises";
 import { spawn } from "node:child_process";
-import * as store from "./store.js";
+import * as store from "@autosolve/core/store";
 
 const CLI = new URL("../bin/autosolve.js", import.meta.url).pathname;
 

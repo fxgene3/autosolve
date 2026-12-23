@@ -30,6 +30,10 @@ if (Math.random() < Number(process.env.FAKEGH_FAIL_RATE || 0)) die("error connec
 if (process.env.FAKEGH_LATENCY_MS) sleep(Number(process.env.FAKEGH_LATENCY_MS));
 
 const [a0, a1] = args;
+// FAKEGH_HANG_AUTH_STATUS: `gh auth status` never returns (seen live). FAKEGH_HANG_USER=<login>:
+// that account's token check never returns.
+if (a0 === "auth" && a1 === "status" && process.env.FAKEGH_HANG_AUTH_STATUS) sleep(600000);
+if (a0 === "api" && a1 === "user" && process.env.FAKEGH_HANG_USER === me) sleep(600000);
 if (a0 === "auth" && a1 === "status") out({ hosts: { "github.com": LOGINS.map((l, i) => ({ login: l, state: "success", active: i === 0, host: "github.com" })) } });
 if (a0 === "auth" && a1 === "token") { const u = opt("-u"); if (!LOGINS.includes(u)) die(`no oauth token found for ${u}`); out("tok-" + u); }
 if (a0 === "api" && a1 === "user") out(me);

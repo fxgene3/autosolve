@@ -1,5 +1,8 @@
 import { withRetry, isTransient, isRetryable } from "./retry.js";
-import { sh, as, currentAccount } from "./exec.js";
+import { sh, as, currentAccount, checkAccount } from "./exec.js";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 // Read-only gh commands get automatic retry on network flakes. Under a 5% flake rate, 16 of 60
 // stress-test solves failed because only clone/fork/push/PR-create retried. Writes (issue edit,
@@ -139,11 +142,38 @@ export async function searchIssues(repo, filters) {
   return JSON.parse(out || "[]");
 }
 
-// Accounts gh has stored for github.com with a working token.
-export async function listAuthedLogins() {
+// Logins gh has stored for github.com, read from its config file: local, instant, no network.
+// `gh auth status` checks every account over the network one after another and was seen live
+// taking 15 minutes, holding up every multi-account command. null if the file can't be read.
+export function storedLogins() {
+  const dir = process.env.GH_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "gh");
+  let text;
+  try { text = readFileSync(join(dir, "hosts.yml"), "utf8"); } catch { return null; }
+  return parseHostsUsers(text);
+}
+
+// The `users:` keys under `github.com:` in gh's hosts.yml (gh >= 2.40 multi-account format).
+export function parseHostsUsers(text) {
+  const logins = [];
+  let host = null, usersIndent = -1, childIndent = -1;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    const key = /^\s*([^:\s]+):/.exec(line)?.[1];
+    if (indent === 0) { host = key; usersIndent = -1; continue; }
+    if (host !== "github.com") continue;
+    if (key === "users" && usersIndent < 0) { usersIndent = indent; childIndent = -1; continue; }
+    if (usersIndent >= 0) {
+      if (indent <= usersIndent) { usersIndent = -1; continue; }
+      if (childIndent < 0) childIndent = indent;
+      if (indent === childIndent && key && /^[A-Za-z0-9-]{1,39}$/.test(key)) logins.push(key);
+    }
+  }
+  return [...new Set(logins)];
+}
+
+async function loginsFromAuthStatus() {
   // gh exits non-zero when any stored account is broken, but still prints the JSON.
-  // A network flake makes gh exit non-zero too, so retry on flake signatures, then fall back
-  // to the printed output.
   const out = await withRetry(
     () => sh("gh", ["auth", "status", "--json", "hosts"]).catch((e) => { if (isTransient(e)) throw e; return e.message; }),
     { attempts: 4, label: "gh auth status", retryIf: isTransient }
@@ -151,6 +181,26 @@ export async function listAuthedLogins() {
   let hosts;
   try { hosts = JSON.parse(out).hosts; } catch { throw new Error(`can't read \`gh auth status\`: ${out.slice(0, 200)}`); }
   return (hosts["github.com"] || []).filter((a) => a.state === "success").map((a) => a.login);
+}
+
+// Accounts gh has stored for github.com whose token works and really is that account. Checked
+// in parallel, each capped (AUTOSOLVE_TOKEN_TIMEOUT_MS); a broken or hanging account is left out
+// with a one-line warning instead of stalling or failing the whole command. Once per process.
+let authed = null;
+export function listAuthedLogins() {
+  authed ??= (async () => {
+    const stored = storedLogins();
+    if (!stored?.length) return loginsFromAuthStatus();
+    const checked = await Promise.allSettled(stored.map((login) => checkAccount(login)));
+    const ok = [];
+    checked.forEach((r, i) => {
+      if (r.status === "fulfilled") ok.push(stored[i]);
+      else console.error(`(skipping account ${stored[i]}: ${r.reason.message.split("\n")[0].slice(0, 160)})`);
+    });
+    return ok;
+  })();
+  authed.catch(() => { authed = null; });
+  return authed;
 }
 
 // Issues assigned to the authenticated user, open, across every repo gh can see.

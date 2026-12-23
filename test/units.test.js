@@ -97,3 +97,14 @@ test("resolveNames: exact, tight, prefix, ambiguous, too short", async () => {
   assert.match(r.smartdev.note, /ambiguous: smartdev-stack-1, smartdevteam99/);
   assert.equal(r.nobody.login, null);
 });
+
+test("parseHostsUsers: github.com users only, nested keys ignored, legacy format gives none", async () => {
+  const { parseHostsUsers } = await import("../src/gh.js");
+  const yml = [
+    "github.com:", "    git_protocol: https", "    users:", "        alice:", "            oauth_token: x", "        Bob-2:", "    user: alice",
+    "ghe.corp.com:", "    users:", "        carol:",
+  ].join("\n");
+  assert.deepEqual(parseHostsUsers(yml), ["alice", "Bob-2"]);
+  assert.deepEqual(parseHostsUsers("github.com:\n    oauth_token: x\n    user: solo\n"), []);
+  assert.deepEqual(parseHostsUsers(""), []);
+});

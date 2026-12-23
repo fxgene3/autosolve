@@ -47,6 +47,18 @@ test("run agents: solves every account's issues with the default 3 accounts x 4 
   assert.equal(dupPrs(w), 0);
 });
 
+test("accounts come from hosts.yml: a hanging `gh auth status` is never called, a hanging account is skipped, the rest run", async (t) => {
+  const w = makeWorld({ logins: ["acctA", "acctB", "acctC", "maint"], repos: { "up/r1": { push: ["maint"] } }, issues: issuesFor(6, "up/r1", ["acctA", "acctB", "acctC"]) });
+  t.after(() => w.cleanup());
+  const t0 = Date.now();
+  const { code, out } = await w.cli(["run", "agents", "--dry-run"], { FAKEGH_HANG_AUTH_STATUS: "1", FAKEGH_HANG_USER: "acctC", AUTOSOLVE_TOKEN_TIMEOUT_MS: "1500" });
+  assert.equal(code, 0, out);
+  assert.ok(Date.now() - t0 < 10000, `took ${Date.now() - t0}ms`);
+  assert.match(out, /skipping account acctC: no answer within 2s/);
+  assert.match(out, /4 issue\(s\) across 2 account\(s\)/);
+  assert.doesNotMatch(out, /\[acctC\]/);
+});
+
 test("a fetch failure that never recovers still leaves a run record", async (t) => {
   const w = makeWorld({ logins: ["acctA"], repos: { "up/r1": {} }, issues: {} });
   t.after(() => w.cleanup());

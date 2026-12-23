@@ -14,7 +14,12 @@ export function makeWorld({ logins, repos, issues }) {
   fs.mkdirSync(path.join(dir, "git"));
   const gitconfig = path.join(dir, "gitconfig");
   fs.writeFileSync(gitconfig, `[user]\n\tname = e2e\n\temail = e2e@example.invalid\n[url "file://${dir}/git/"]\n\tinsteadOf = https://github.com/\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n`);
+  // gh's account list comes from hosts.yml; never let tests see the real one.
+  const ghConfig = path.join(dir, "ghconfig");
+  fs.mkdirSync(ghConfig);
+  fs.writeFileSync(path.join(ghConfig, "hosts.yml"), `github.com:\n    git_protocol: https\n    users:\n${logins.map((l) => `        ${l}:\n`).join("")}    user: ${logins[0]}\n`);
   const env = {
+    GH_CONFIG_DIR: ghConfig,
     PATH: `${BIN}:${process.env.PATH}`,
     HOME: process.env.HOME,
     FAKE: dir,

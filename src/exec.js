@@ -21,21 +21,26 @@ export function currentAccount() {
   return ctx.getStore()?.login ?? null;
 }
 
-function rawExec(cmd, args, { cwd, env, maxBuffer = 1024 * 1024 * 32 } = {}) {
+function rawExec(cmd, args, { cwd, env, maxBuffer = 1024 * 1024 * 32, timeout = 0 } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd, env, maxBuffer }, (err, stdout, stderr) => {
-      if (err) reject(new Error(stderr?.trim() || stdout?.trim() || err.message));
+    execFile(cmd, args, { cwd, env, maxBuffer, timeout, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
+      if (err?.killed && timeout) reject(new Error(`no answer within ${Math.round(timeout / 1000)}s from ${cmd} ${args.slice(0, 2).join(" ")}`)); // not a retryable flake: a hang would just hang again
+      else if (err) reject(new Error(stderr?.trim() || stdout?.trim() || err.message));
       else resolve(stdout.trim());
     });
   });
 }
 
+// A token check that hangs (seen live: `gh auth status` took 15 min) must not hold up every
+// other account, so each step is capped.
+const TOKEN_CHECK_MS = () => Number(process.env.AUTOSOLVE_TOKEN_TIMEOUT_MS || 15000);
+
 async function verifiedToken(login) {
   // Read from gh's own store for that user; without stripping env, an ambient GH_TOKEN would win.
-  const token = await rawExec("gh", ["auth", "token", "--hostname", "github.com", "-u", login], { env: withoutGithubTokens() });
+  const token = await rawExec("gh", ["auth", "token", "--hostname", "github.com", "-u", login], { env: withoutGithubTokens(), timeout: TOKEN_CHECK_MS() });
   // gh's keyring can hold the wrong token under a login (seen live: one account's entry
   // authenticated as another). Acting on it would push and comment as someone else, so check once.
-  const actual = await rawExec("gh", ["api", "user", "--jq", ".login"], { env: { ...withoutGithubTokens(), GH_TOKEN: token } });
+  const actual = await rawExec("gh", ["api", "user", "--jq", ".login"], { env: { ...withoutGithubTokens(), GH_TOKEN: token }, timeout: TOKEN_CHECK_MS() });
   if (actual.toLowerCase() !== login.toLowerCase()) {
     throw new Error(`gh's stored token for ${login} authenticates as ${actual} — fix with: gh auth logout -u ${login} && gh auth login`);
   }
@@ -50,6 +55,9 @@ async function tokenFor(login) {
   }
   return tokens.get(login);
 }
+
+// Resolves once `login`'s stored token is fetched and proven to authenticate as `login`.
+export const checkAccount = (login) => tokenFor(login).then(() => login);
 
 // Run `fn` acting as `login` (null = whatever gh/env would use by default). Nests and is safe
 // under concurrency: each async chain sees only its own account.
